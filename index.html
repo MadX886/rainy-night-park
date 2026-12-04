@@ -1,0 +1,2849 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>公园微缩模型</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #141D38; }
+  canvas { display: block; }
+
+
+  /* 天气切换：左上角一枚小胶囊 */
+  #weather-panel {
+    position: fixed;
+    top: 18px;
+    left: 18px;
+    z-index: 10;
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 999px;
+    background: rgba(10, 14, 24, 0.55);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    box-shadow: 0 2px 14px rgba(0, 0, 0, 0.35);
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    user-select: none;
+  }
+  #weather-panel button {
+    appearance: none;
+    border: 0;
+    border-radius: 999px;
+    padding: 7px 15px;
+    font-size: 13px;
+    line-height: 1;
+    letter-spacing: 0.04em;
+    color: rgba(226, 234, 246, 0.72);
+    background: transparent;
+    cursor: pointer;
+    transition: color 0.18s ease, background-color 0.18s ease;
+  }
+  #weather-panel button:hover { color: #fff; }
+  #weather-panel button.is-active {
+    color: #1a2130;
+    background: #e8eef6;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="weather-panel">
+  <button type="button" data-weather="night" class="is-active">雨夜</button>
+  <button type="button" data-weather="day">晴天白日</button>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+// ---------------------------------------------------------------- 画布尺寸
+const viewWidth  = () => window.innerWidth;
+const viewHeight = () => window.innerHeight;
+
+// ---------------------------------------------------------------- 场景
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x141D38);
+
+// ---------------------------------------------------------------- 天空渐变天幕
+// 二次元动画里的天空不是一块纯色：上深下浅的竖向渐变，地平线附近发白。
+// 用一个反面渲染的大球包住全场，只做着色不参与任何光照/描边/分档。
+const skyUniforms = {
+  uTop: { value: new THREE.Color(0x0B1430) },
+  uBottom: { value: new THREE.Color(0x22345C) }
+};
+
+const skyDome = new THREE.Mesh(
+  new THREE.SphereGeometry(180, 32, 20),
+  new THREE.ShaderMaterial({
+    uniforms: skyUniforms,
+    vertexShader: `
+      varying float vH;
+      void main() {
+        vH = normalize(position).y;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uTop;
+      uniform vec3 uBottom;
+      varying float vH;
+      void main() {
+        float t = smoothstep(-0.35, 0.55, vH);
+        gl_FragColor = vec4(mix(uBottom, uTop, t), 1.0);
+      }
+    `,
+    side: THREE.BackSide,
+    depthWrite: false
+  })
+);
+skyDome.renderOrder = -1;
+skyDome.frustumCulled = false;
+skyDome.userData.noOutline = true;
+scene.add(skyDome);
+
+// ---------------------------------------------------------------- 夜空的月亮
+// 一张画出来的月亮（月盘 + 月海暗斑 + 外圈柔光），贴在远处，只在雨夜出现。
+const moonTexture = (() => {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const c = size / 2;
+
+  const glow = ctx.createRadialGradient(c, c, 0, c, c, c);
+  glow.addColorStop(0.0, 'rgba(252,252,240,1.0)');
+  glow.addColorStop(0.30, 'rgba(248,249,234,0.98)');
+  glow.addColorStop(0.34, 'rgba(226,235,238,0.42)');
+  glow.addColorStop(0.52, 'rgba(196,216,236,0.12)');
+  glow.addColorStop(1.0, 'rgba(180,204,232,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, size, size);
+
+  // 月海：几块淡淡的暗斑，让它不像一个纯圆片
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(c, c, size * 0.3, 0, Math.PI * 2);
+  ctx.clip();
+  const seas = [
+    [c - size * 0.09, c - size * 0.07, size * 0.11],
+    [c + size * 0.1, c + size * 0.02, size * 0.08],
+    [c - size * 0.03, c + size * 0.12, size * 0.07],
+    [c + size * 0.04, c - size * 0.13, size * 0.05]
+  ];
+  seas.forEach(([x, y, r]) => {
+    const blot = ctx.createRadialGradient(x, y, 0, x, y, r);
+    blot.addColorStop(0, 'rgba(214,216,196,0.55)');
+    blot.addColorStop(1, 'rgba(214,216,196,0)');
+    ctx.fillStyle = blot;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  });
+  ctx.restore();
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+})();
+
+// 月亮本体：台子正上方偏右的一颗球 + 外圈柔光，位置就是夜里那束月光的来向
+const MOON_POSITION = new THREE.Vector3(8, 10.5, -6);
+
+// 月面：偏灰的底色 + 几块大月海 + 一堆环形山，让月亮不是一颗死白灯泡
+const moonSurfaceTexture = (() => {
+  const width = 512;
+  const height = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+
+  ctx.fillStyle = '#C6CBD4';
+  ctx.fillRect(0, 0, width, height);
+
+  const seas = [
+    [0.30, 0.36, 0.15], [0.45, 0.28, 0.09], [0.26, 0.56, 0.10],
+    [0.60, 0.46, 0.12], [0.53, 0.64, 0.07], [0.72, 0.36, 0.06]
+  ];
+  seas.forEach(([fx, fy, fr]) => {
+    const x = fx * width;
+    const y = fy * height;
+    const r = fr * width;
+    const gradient = ctx.createRadialGradient(x, y, 0, x, y, r);
+    gradient.addColorStop(0, 'rgba(146,154,168,0.75)');
+    gradient.addColorStop(1, 'rgba(146,154,168,0)');
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  for (let i = 0; i < 110; i++) {
+    const x = pseudoRandom(i * 3.71 + 1.13) * width;
+    const y = pseudoRandom(i * 7.37 + 5.91) * height;
+    const r = 2 + pseudoRandom(i * 2.11) * 9;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(138,146,162,0.45)';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(x - r * 0.28, y - r * 0.28, r * 0.66, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(226,230,238,0.32)';
+    ctx.fill();
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+})();
+
+const moonGroup = new THREE.Group();
+moonGroup.position.copy(MOON_POSITION);
+scene.add(moonGroup);
+
+const moonSphere = new THREE.Mesh(
+  new THREE.SphereGeometry(1.4, 40, 28),
+  new THREE.MeshBasicMaterial({ map: moonSurfaceTexture, color: 0x9AA3B2 })
+);
+moonSphere.rotation.y = -0.6;
+moonSphere.userData.noOutline = true;
+moonGroup.add(moonSphere);
+
+const moonGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: moonTexture,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  opacity: 0.38
+}));
+moonGlow.scale.set(6.5, 6.5, 1);
+moonGroup.add(moonGlow);
+
+moonGroup.visible = true;
+
+// ---------------------------------------------------------------- 透视相机
+// 坐标约定：X 向东（画面右），Z 向南（朝观看者），Y 向上。
+// 相机在南侧（+Z）略偏西（-X）、抬高俯视全场。
+const camera = new THREE.PerspectiveCamera(45, viewWidth() / viewHeight(), 0.1, 500);
+camera.position.set(-18.5, 16.5, 22.5);
+
+// ---------------------------------------------------------------- 渲染器
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(viewWidth(), viewHeight());
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// ---------------------------------------------------------------- 视角控制
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.4, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.minDistance = 8;
+controls.maxDistance = 60;
+controls.maxPolarAngle = Math.PI * 0.495;   // 不钻到台子底下
+controls.update();
+
+// ---------------------------------------------------------------- 基础光照（夜）
+// 夜晚八九点：全场只有一层很微弱的冷蓝自然光 —— 只够勉强看清各物体轮廓，
+// 看不清细节，严禁亮成阴天感；真正的主光源是南侧那盏路灯（暖黄）。
+const skyLight = new THREE.HemisphereLight(0x2A3760, 0x0E1218, 1.15);
+scene.add(skyLight);
+
+// 极弱的冷月光：只用来给全场留一层极淡的柔和投影，方向性和路灯错开
+const sunLight = new THREE.DirectionalLight(0x9FB4DE, 1.05);
+// 月光方向 = 月亮所在的方位（东北），角度抬到约 35° 以便地面和物件都吃到光
+const moonAzimuth = MOON_POSITION.clone().normalize();
+sunLight.position.copy(moonAzimuth).multiplyScalar(40);
+sunLight.target.position.set(0, 0, 0);
+scene.add(sunLight.target);
+sunLight.shadow.camera.updateProjectionMatrix();
+
+// 月亮照不到的前脸（尤其楼的南墙）用一层很弱的冷色补光提起来，
+// 否则整栋楼会黑成一块。它不投影，只负责“让暗部还有形状”。
+const MOON_LIGHT_POSITION = [sunLight.position.x, sunLight.position.y, sunLight.position.z];
+const moonFill = new THREE.DirectionalLight(0xAEBEDC, 0.55);
+moonFill.position.set(-14, 10, 18);
+moonFill.castShadow = false;
+scene.add(moonFill);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+const shadowCam = sunLight.shadow.camera;
+shadowCam.left   = -16;
+shadowCam.right  =  16;
+shadowCam.top    =  16;
+shadowCam.bottom = -16;
+shadowCam.near   =  1;
+shadowCam.far    =  60;
+shadowCam.updateProjectionMatrix();
+sunLight.shadow.bias = -0.0006;
+sunLight.shadow.normalBias = 0.06;
+scene.add(sunLight);
+
+// ---------------------------------------------------------------- 台子
+// 正方形 20（X）× 20（Z）× 厚 1.0 的纯黑哑光台座；
+// 顶面放在 y = 0，草地直接铺在顶面上。底座再加一圈略宽的“脚”和一道机加工亮边，
+// 让它看起来像展台上的精细模型，而不是一块悬空的方块。
+const TABLE_SIZE = 20;
+const TABLE_THICKNESS = 1.0;
+
+const tableMaterial = new THREE.MeshStandardMaterial({
+  color: 0x0A0A0C,
+  roughness: 0.98,
+  metalness: 0.0,
+  side: THREE.DoubleSide
+});
+
+// 机加工亮边：比主体略亮一档的窄边，吃光后在台座口沿拉出一条细线
+const tableEdgeMaterial = new THREE.MeshStandardMaterial({
+  color: 0x34343C,
+  roughness: 0.55,
+  metalness: 0.35
+});
+
+// 台子：20 × 20 × 1.0 完整一块，顶面 y = 0，楼体落在它北边那条上。
+const TABLE_Z0 = -10;
+const TABLE_DEPTH = TABLE_SIZE / 2 - TABLE_Z0;
+
+const tableMesh = new THREE.Mesh(
+  new THREE.BoxGeometry(TABLE_SIZE, TABLE_THICKNESS, TABLE_DEPTH),
+  tableMaterial
+);
+tableMesh.position.set(0, -TABLE_THICKNESS / 2, (TABLE_SIZE / 2 + TABLE_Z0) / 2);
+tableMesh.receiveShadow = true;
+scene.add(tableMesh);
+
+// 底座：比主体大一小圈、更薄的一层，像模型底托
+const TABLE_FOOT = 0.28;
+const tableFoot = new THREE.Mesh(
+  new THREE.BoxGeometry(TABLE_SIZE + TABLE_FOOT * 2, 0.12, TABLE_DEPTH + TABLE_FOOT * 2),
+  tableMaterial
+);
+tableFoot.position.set(0, -TABLE_THICKNESS - 0.06, (TABLE_SIZE / 2 + TABLE_Z0) / 2);
+tableFoot.receiveShadow = true;
+scene.add(tableFoot);
+
+// 口沿亮边：贴着台座顶面下方一圈薄片，四面各一条
+{
+  const edgeY = -0.024;
+  const edgeH = 0.048;
+  const edgeD = 0.014;
+  const edgeHalf = TABLE_SIZE / 2;
+  const edgeZCenter = (TABLE_SIZE / 2 + TABLE_Z0) / 2;
+  const edgeDepth = TABLE_DEPTH;
+
+  const addEdge = (width, depth, x, z) => {
+    const edge = new THREE.Mesh(new THREE.BoxGeometry(width, edgeH, depth), tableEdgeMaterial);
+    edge.position.set(x, edgeY, z);
+    edge.castShadow = false;
+    edge.receiveShadow = true;
+    scene.add(edge);
+  };
+
+  addEdge(TABLE_SIZE + edgeD * 2, edgeD, 0, edgeZCenter - edgeDepth / 2 - edgeD / 2);
+  addEdge(TABLE_SIZE + edgeD * 2, edgeD, 0, edgeZCenter + edgeDepth / 2 + edgeD / 2);
+  addEdge(edgeD, edgeDepth + edgeD * 2, -edgeHalf - edgeD / 2, edgeZCenter);
+  addEdge(edgeD, edgeDepth + edgeD * 2, edgeHalf + edgeD / 2, edgeZCenter);
+}
+
+// ---------------------------------------------------------------- 地形高度场
+// 草地、石板、鹅卵石共用这一套高度，保证互相贴合。
+// 起伏用 3 层 value noise（fBm）叠出来：不规律、不重复，处处平滑连续、无折角；
+// 整体往东北缓缓抬高；东北角为歇脚地台地（+0.4），
+// 南、西外缘的过渡带宽度沿边在 2.2–4.6m 之间变化，坡有长有短，不做成一条均匀斜坡。
+const GROUND_SIZE = 20;
+const GROUND_SEGMENTS = 160;
+const GROUND_BASE = 0.21;          // 基准面，保证最低点也不低于台面
+const GROUND_BOTTOM = -0.05;       // 实心体的底面（略埋进台面，避免缝）
+const TERRACE_HEIGHT = 0.4;
+const TERRACE = { x0: 1.0, z0: -8.87, x1: 10.0, z1: -1.85 };   // 东北角 9（X）× 7（Z）
+const TERRACE_TRANSITION = 2.5;
+
+function smoothstep(edge0, edge1, x) {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+// 确定性整数哈希，返回 0..1
+function hash2(ix, iz) {
+  let h = Math.imul(ix, 374761393) + Math.imul(iz, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+// 平滑插值的 value noise，输出 0..1，C1 连续
+function valueNoise(x, z) {
+  const ix = Math.floor(x);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const a = hash2(ix, iz);
+  const b = hash2(ix + 1, iz);
+  const c = hash2(ix, iz + 1);
+  const d = hash2(ix + 1, iz + 1);
+  return (a * (1 - ux) + b * ux) * (1 - uz) + (c * (1 - ux) + d * ux) * uz;
+}
+
+// 三层不同尺度叠加：大团缓丘 + 中丘 + 小起伏
+function fbm(x, z) {
+  return 0.55 * valueNoise(x * 0.16 + 11.3, z * 0.16 - 4.7)
+       + 0.28 * valueNoise(x * 0.38 - 3.1, z * 0.38 + 8.9)
+       + 0.17 * valueNoise(x * 0.85 + 5.7, z * 0.85 + 1.2);
+}
+
+// 台地过渡带宽度沿边变化：有的地方坡短、有的地方坡拖得很远，避免一条均匀的斜坡
+function transitionWidthX(z) {          // 西边缘：沿 z 方向变化
+  return 2.2 + 2.4 * valueNoise(z * 0.50 + 11.7, 4.3);
+}
+function transitionWidthZ(x) {          // 南边缘：沿 x 方向变化
+  return 2.2 + 2.4 * valueNoise(x * 0.50 + 3.9, 19.1);
+}
+
+function terraceMask(x, z) {
+  const alongX = smoothstep(TERRACE.x0 - transitionWidthX(z), TERRACE.x0, x);
+  const alongZ = 1 - smoothstep(TERRACE.z1, TERRACE.z1 + transitionWidthZ(x), z);
+  return alongX * alongZ;
+}
+
+function terrainHeight(x, z) {
+  const half = GROUND_SIZE / 2;
+  const tilt = 0.08 * ((x + half) / GROUND_SIZE) * ((half - z) / GROUND_SIZE);
+  const undulation = (fbm(x, z) - 0.5) * 0.40;      // 峰值约 ±0.2
+  const m = terraceMask(x, z);
+  // 台地：在本地基准上整体抬起 0.4（比石板路高约 0.4），台地内部去掉起伏变平缓
+  return GROUND_BASE + tilt + undulation * (1 - m) + TERRACE_HEIGHT * m;
+}
+
+// 用石板四角的实测地面高度拟合出一块贴合坡面的平面（返回该平面在中心处的高度）
+function fitSlabPlane(x, z, halfW, halfL, normal) {
+  const h00 = terrainHeight(x - halfW, z - halfL);
+  const h10 = terrainHeight(x + halfW, z - halfL);
+  const h01 = terrainHeight(x - halfW, z + halfL);
+  const h11 = terrainHeight(x + halfW, z + halfL);
+  const slopeX = ((h10 + h11) - (h00 + h01)) / (4 * halfW);
+  const slopeZ = ((h01 + h11) - (h00 + h10)) / (4 * halfL);
+  normal.set(-slopeX, 1, -slopeZ).normalize();
+  return (h00 + h10 + h01 + h11) / 4;
+}
+
+// ---------------------------------------------------------------- 草地（实心体）
+// 不是一层薄面：上表面高度场 + 四周侧壁 + 底面封口，是一个闭合的实心块。
+let grassDark = new THREE.Color(0x263A22);
+let grassLight = new THREE.Color(0x31482C);
+let grassSide = new THREE.Color(0x1B2918);    // 侧壁/断面，比草面深一档
+
+function grassColorAt(x, z, target) {
+  const noise = 0.5
+    + 0.35 * (valueNoise(x * 0.30 + 4.1, z * 0.30 - 2.3) - 0.5)
+    + 0.20 * (valueNoise(x * 0.72 - 6.5, z * 0.72 + 3.7) - 0.5);
+  return target.copy(grassDark).lerp(grassLight, THREE.MathUtils.clamp(noise, 0, 1));
+}
+
+const groundGeometry = (() => {
+  const segX = GROUND_SEGMENTS;
+  const segZ = GROUND_SEGMENTS;
+  const nx = segX + 1;
+  // 比台面略大 6mm：草地块稍稍盖过台子边沿，避免与台子侧面共面打架（锯齿花边）
+  const half = GROUND_SIZE / 2 + 0.006;
+  // 北侧从这里截断：楼体占掉的那条草地不再生成，草面正好收在楼脚
+  const zMin = -8.90;
+  const zMax = half;
+  const xMin = -half;
+  const xMax = half;
+  const stepX = (xMax - xMin) / segX;
+  const stepZ = (zMax - zMin) / segZ;
+  const positions = [];
+  const colors = [];
+  const indices = [];
+  const mixed = new THREE.Color();
+
+  // 1) 上表面网格
+  for (let i = 0; i <= segZ; i++) {
+    const z = zMin + i * stepZ;
+    for (let j = 0; j <= segX; j++) {
+      const x = xMin + j * stepX;
+      positions.push(x, terrainHeight(x, z), z);
+      grassColorAt(x, z, mixed);
+      colors.push(mixed.r, mixed.g, mixed.b);
+    }
+  }
+  for (let i = 0; i < segZ; i++) {
+    for (let j = 0; j < segX; j++) {
+      const a = i * nx + j;
+      const b = a + 1;
+      const c = a + nx;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);          // 法线朝上
+    }
+  }
+
+  // 2) 四周侧壁：从地表直落到底面，断面用深一档的草绿
+  const corners = [[xMin, zMax], [xMax, zMax], [xMax, zMin], [xMin, zMin]];
+  for (let e = 0; e < 4; e++) {
+    const p = corners[e];
+    const q = corners[(e + 1) % 4];
+    for (let i = 0; i < segX; i++) {
+      const t0 = i / segX;
+      const t1 = (i + 1) / segX;
+      const x0 = p[0] + (q[0] - p[0]) * t0;
+      const z0 = p[1] + (q[1] - p[1]) * t0;
+      const x1 = p[0] + (q[0] - p[0]) * t1;
+      const z1 = p[1] + (q[1] - p[1]) * t1;
+      const y0 = terrainHeight(x0, z0);
+      const y1 = terrainHeight(x1, z1);
+      const base = positions.length / 3;
+      positions.push(
+        x0, y0, z0,
+        x0, GROUND_BOTTOM, z0,
+        x1, GROUND_BOTTOM, z1,
+        x1, y1, z1
+      );
+      for (let k = 0; k < 4; k++) colors.push(grassSide.r, grassSide.g, grassSide.b);
+      indices.push(base, base + 2, base + 1, base, base + 3, base + 2);
+    }
+  }
+
+  // 3) 底面封口
+  const by = GROUND_BOTTOM;
+  const b0 = positions.length / 3;
+  positions.push(xMin, by, zMin, xMax, by, zMin, xMax, by, zMax, xMin, by, zMax);
+  for (let k = 0; k < 4; k++) colors.push(grassSide.r, grassSide.g, grassSide.b);
+  indices.push(b0, b0 + 1, b0 + 2, b0, b0 + 2, b0 + 3);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return geometry;
+})();
+
+const grassMaterial = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  roughness: 1.0,
+  metalness: 0.0,
+  side: THREE.DoubleSide
+});
+
+const grassMesh = new THREE.Mesh(groundGeometry, grassMaterial);
+grassMesh.castShadow = true;
+grassMesh.receiveShadow = true;
+scene.add(grassMesh);
+
+// ---------------------------------------------------------------- 石板路
+// 沿 X 横穿整个草地（Z ≈ +6，离南缘约 4m）：一排石板左右贯通两边，
+// 单块 0.6（X）× 1.2（Z）× 0.08，窄面朝观看者，块间留 0.4–0.6 的草缝。
+const PATH = {
+  centerX: 0,
+  z: 6.0,
+  count: 18,
+  slabWidth: 0.6,
+  slabLength: 1.2,
+  slabThickness: 0.08,
+  bandWidth: 0.8
+};
+
+function pseudoRandom(seed) {
+  const value = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+  return value - Math.floor(value);
+}
+
+// 每块石板单独生成一块几何体：顶面按噪声做出粗糙起伏，
+// 用非索引三角形（逐面法线）呈现"面片式"石面，正好贴合三渲二的硬朗质感；
+// 四周侧壁从顶面边缘直落，边缘点与顶面共用同一位置，不留缝。
+function buildSlabGeometry(seed) {
+  const hw = PATH.slabWidth / 2;
+  const hl = PATH.slabLength / 2;
+  const ht = PATH.slabThickness / 2;
+  const nx = 16;
+  const nz = 32;
+
+  // 石面起伏：三层噪声，峰值约 ±13mm，每块石板相位不同
+  const bump = (x, z) =>
+    (valueNoise(x * 13 + seed * 7.3, z * 13 - seed * 3.1) - 0.5) * 0.014 +
+    (valueNoise(x * 27 - seed * 5.2, z * 27 + seed * 9.7) - 0.5) * 0.009 +
+    (valueNoise(x * 52 + seed * 3.9, z * 52 - seed * 6.4) - 0.5) * 0.004;
+
+  const positions = [];
+  const colors = [];
+  const push = (a, b, c, shade) => {
+    positions.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
+    for (let k = 0; k < 3; k++) colors.push(shade, shade, shade);
+  };
+  // 按面板高度差给一点很轻的深浅（配合逐面法线，出现小块面的石面斑驳）
+  const shadeOf = (a, b, c) => {
+    const avg = ((a[1] + b[1] + c[1]) / 3 - ht) / 0.014;
+    return THREE.MathUtils.clamp(1 + avg * 0.07, 0.9, 1.1);
+  };
+
+  const grid = [];
+  for (let i = 0; i <= nz; i++) {
+    const z = -hl + (PATH.slabLength * i) / nz;
+    const row = [];
+    for (let j = 0; j <= nx; j++) {
+      const x = -hw + (PATH.slabWidth * j) / nx;
+      row.push([x, ht + bump(x, z), z]);
+    }
+    grid.push(row);
+  }
+
+  // 顶面
+  for (let i = 0; i < nz; i++) {
+    for (let j = 0; j < nx; j++) {
+      const a = grid[i][j];
+      const b = grid[i][j + 1];
+      const c = grid[i + 1][j + 1];
+      const d = grid[i + 1][j];
+      push(a, c, b, shadeOf(a, c, b));
+      push(a, d, c, shadeOf(a, d, c));
+    }
+  }
+
+  // 四周侧壁（绕一圈：南 → 东 → 北 → 西，法线朝外）
+  const edges = [
+    Array.from({ length: nx + 1 }, (_, j) => grid[nz][j]),
+    Array.from({ length: nz + 1 }, (_, k) => grid[nz - k][nx]),
+    Array.from({ length: nx + 1 }, (_, j) => grid[0][nx - j]),
+    Array.from({ length: nz + 1 }, (_, k) => grid[k][0])
+  ];
+  for (const edge of edges) {
+    for (let k = 0; k < edge.length - 1; k++) {
+      const a0 = edge[k];
+      const a1 = edge[k + 1];
+      const b0 = [a0[0], -ht, a0[2]];
+      const b1 = [a1[0], -ht, a1[2]];
+      push(a0, b0, b1, 0.94);
+      push(a0, b1, a1, 0.94);
+    }
+  }
+
+  // 底面
+  const p0 = [-hw, -ht, -hl];
+  const p1 = [hw, -ht, -hl];
+  const p2 = [hw, -ht, hl];
+  const p3 = [-hw, -ht, hl];
+  push(p0, p1, p2, 0.9);
+  push(p0, p2, p3, 0.9);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+const slabPalette = [0x6F6A5E, 0x767065, 0x686358, 0x7B766B];
+
+// 通用粗糙长方体：六面细分 + 噪声位移（位移是同一套三向噪声，接缝处不会裂开），
+// 非索引三角形 → 逐面法线，出来就是石料那种碎面感。给石砖、地砖共用。
+function buildRoughBox(w, h, d, segX, segY, segZ, amp, seed) {
+  const positions = [];
+  const colors = [];
+  const hw = w / 2;
+  const hh = h / 2;
+  const hd = d / 2;
+  const s = seed * 7.31 + 0.5;
+
+  const displace = (x, y, z) => [
+    (valueNoise(y * 16 + s, z * 16 - s) - 0.5) * amp,
+    (valueNoise(x * 16 - s, z * 16 + s) - 0.5) * amp,
+    (valueNoise(x * 16 + s, y * 16 - s) - 0.5) * amp
+  ];
+
+  const emit = (a, b, c, nx, ny, nz) => {
+    const abx = b[0] - a[0], aby = b[1] - a[1], abz = b[2] - a[2];
+    const acx = c[0] - a[0], acy = c[1] - a[1], acz = c[2] - a[2];
+    const cx = aby * acz - abz * acy;
+    const cy = abz * acx - abx * acz;
+    const cz = abx * acy - aby * acx;
+    const flip = (cx * nx + cy * ny + cz * nz) < 0;
+    const p1 = a;
+    const p2 = flip ? c : b;
+    const p3 = flip ? b : c;
+    const mx = (p1[0] + p2[0] + p3[0]) / 3;
+    const my = (p1[1] + p2[1] + p3[1]) / 3;
+    const mz = (p1[2] + p2[2] + p3[2]) / 3;
+    const shade = 1 + (valueNoise(mx * 9 + s, mz * 9 - my * 7) - 0.5) * 0.18;
+    positions.push(p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], p3[0], p3[1], p3[2]);
+    for (let k = 0; k < 3; k++) colors.push(shade, shade, shade);
+  };
+
+  const face = (ox, oy, oz, ux, uy, uz, vx, vy, vz, su, sv, nx, ny, nz) => {
+    const grid = [];
+    for (let i = 0; i <= sv; i++) {
+      const row = [];
+      for (let j = 0; j <= su; j++) {
+        const a = j / su;
+        const b = i / sv;
+        const x = ox + ux * a + vx * b;
+        const y = oy + uy * a + vy * b;
+        const z = oz + uz * a + vz * b;
+        const n = displace(x, y, z);
+        row.push([x + n[0], y + n[1], z + n[2]]);
+      }
+      grid.push(row);
+    }
+    for (let i = 0; i < sv; i++) {
+      for (let j = 0; j < su; j++) {
+        emit(grid[i][j], grid[i][j + 1], grid[i + 1][j + 1], nx, ny, nz);
+        emit(grid[i][j], grid[i + 1][j + 1], grid[i + 1][j], nx, ny, nz);
+      }
+    }
+  };
+
+  face(hw, -hh, -hd, 0, 0, d, 0, h, 0, segZ, segY, 1, 0, 0);
+  face(-hw, -hh, hd, 0, 0, -d, 0, h, 0, segZ, segY, -1, 0, 0);
+  face(-hw, hh, -hd, w, 0, 0, 0, 0, d, segX, segZ, 0, 1, 0);
+  face(-hw, -hh, -hd, w, 0, 0, 0, 0, d, segX, segZ, 0, -1, 0);
+  face(-hw, -hh, hd, w, 0, 0, 0, h, 0, segX, segY, 0, 0, 1);
+  face(-hw, -hh, -hd, w, 0, 0, 0, h, 0, segX, segY, 0, 0, -1);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+const slabCentersX = [];
+{
+  const offsets = [];
+  let cursor = 0;
+  for (let i = 0; i < PATH.count; i++) {
+    if (i > 0) {
+      const gap = 0.40 + 0.20 * pseudoRandom(i * 3.7);
+      cursor += gap;
+    }
+    offsets.push(cursor + PATH.slabWidth / 2);
+    cursor += PATH.slabWidth;
+  }
+  const startX = PATH.centerX - cursor / 2;
+  for (const offset of offsets) slabCentersX.push(startX + offset);
+}
+
+const upAxis = new THREE.Vector3(0, 1, 0);
+const slabNormal = new THREE.Vector3();
+
+// 雨后湿路面：石板顶上贴一块边缘糊开的浅色反光片（叠加混合，不参与三渲二分档/描边）
+const sheenTexture = (() => {
+  const size = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const gradient = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  gradient.addColorStop(0.0, 'rgba(206,220,244,0.60)');
+  gradient.addColorStop(0.45, 'rgba(196,212,240,0.24)');
+  gradient.addColorStop(1.0, 'rgba(190,208,238,0)');
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, size, size);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+})();
+
+const sheenMaterial = new THREE.MeshBasicMaterial({
+  map: sheenTexture,
+  transparent: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  opacity: 0.26
+});
+
+// 湿反光片：不是每块石板都有，位置、大小、朝向都随机偏一点，
+// 否则一排等距的同样白点会像贴图错误。
+function attachSlabSheen(slab, width, depth, lift, seed = 1) {
+  if (pseudoRandom(seed * 6.13 + 4.7) < 0.45) return;      // 一部分石板是干的
+  const sizeScale = 0.45 + pseudoRandom(seed * 2.37) * 0.6;
+  const sheen = new THREE.Mesh(
+    new THREE.PlaneGeometry(width * sizeScale, depth * sizeScale),
+    sheenMaterial
+  );
+  sheen.rotation.set(
+    -Math.PI / 2,
+    0,
+    (pseudoRandom(seed * 3.91) - 0.5) * Math.PI
+  );
+  sheen.position.set(
+    (pseudoRandom(seed * 5.17) - 0.5) * 0.16,
+    lift,
+    (pseudoRandom(seed * 8.83) - 0.5) * 0.24
+  );
+  sheen.userData.noOutline = true;
+  sheen.userData.wet = true;
+  sheen.renderOrder = 2;
+  slab.add(sheen);
+}
+
+for (let i = 0; i < slabCentersX.length; i++) {
+  const x = slabCentersX[i];
+  const z = PATH.z + (pseudoRandom(i * 9.1) - 0.5) * 0.06;
+  const centerHeight = fitSlabPlane(
+    x, z, PATH.slabWidth / 2, PATH.slabLength / 2, slabNormal
+  );
+  const y = centerHeight + (PATH.slabThickness / 2) * slabNormal.y - 0.018;
+  const slabMaterial = new THREE.MeshStandardMaterial({
+    color: slabPalette[i % slabPalette.length],
+    roughness: 0.9,
+    metalness: 0.0,
+    vertexColors: true
+  });
+  const slab = new THREE.Mesh(buildSlabGeometry(i + 1), slabMaterial);
+  slab.quaternion.setFromUnitVectors(upAxis, slabNormal);           // 贴合地表法线
+  slab.rotateY((pseudoRandom(i * 5.3) - 0.5) * 0.05);               // 面上再微转一点
+  slab.position.set(x, y, z);
+  slab.castShadow = true;
+  slab.receiveShadow = true;
+  attachSlabSheen(slab, PATH.slabWidth * 0.68, PATH.slabLength * 0.4, PATH.slabThickness / 2 + 0.007, i + 1);
+  scene.add(slab);
+}
+
+// ---------------------------------------------------------------- 鹅卵石带
+// 石板两侧 + 石板之间的缝隙都铺鹅卵石。
+// 密度沿路成片变化（有的地方密、有的地方疏），带子外沿跟着噪声起伏，
+// 外沿之外再撒一层零星散石，不让边上形成一条直线。
+const pebblePlacements = [];
+const slabHalfLength = PATH.slabLength / 2;
+const slabHalfWidth = PATH.slabWidth / 2;
+
+// 是否落在某块石板底下（落在下面就跳过，不铺石子）
+function insideSlab(x, z) {
+  for (let i = 0; i < slabCentersX.length; i++) {
+    if (Math.abs(x - slabCentersX[i]) > slabHalfWidth + 0.02) continue;
+    const cz = PATH.z + (pseudoRandom(i * 9.1) - 0.5) * 0.06;
+    if (Math.abs(z - cz) < slabHalfLength + 0.02) return true;
+  }
+  return false;
+}
+
+// 石子带外沿的宽度：0.35~0.95m 起伏，两侧取不同相位 → 边缘是弯曲的不规则线
+function bandWidthAt(x, side) {
+  const n = valueNoise(x * 0.55 + (side > 0 ? 3.7 : 61.3), side > 0 ? 17.9 : 5.1);
+  return 0.35 + 0.60 * n;
+}
+
+// 铺石密度：0.35（稀疏）~ 1（密实），沿路成片过渡
+function pebbleDensityAt(x, z) {
+  const a = valueNoise(x * 0.34 + 9.1, z * 0.60 + 4.3);
+  const b = valueNoise(x * 0.95 - 5.3, z * 1.10 + 12.7);
+  return 0.35 + 0.65 * (0.72 * a + 0.28 * b);
+}
+
+const pebbleStep = 0.13;
+const bandX0 = -GROUND_SIZE / 2 + 0.15;
+const bandX1 = GROUND_SIZE / 2 - 0.15;
+
+for (let gx = bandX0; gx <= bandX1 + 1e-6; gx += pebbleStep) {
+  for (let gz = PATH.z - 1.95; gz <= PATH.z + 1.95 + 1e-6; gz += pebbleStep) {
+    const x = gx + (pseudoRandom(gx * 13.1 + gz * 7.7) - 0.5) * pebbleStep * 0.95;
+    const z = gz + (pseudoRandom(gx * 3.3 + gz * 19.9) - 0.5) * pebbleStep * 0.95;
+    const dz = z - PATH.z;
+    const away = Math.abs(dz) - slabHalfLength;      // 离石板外沿的距离
+
+    if (insideSlab(x, z)) continue;                  // 石板底下不铺，缝隙里照铺
+    const inStrip = Math.abs(dz) < slabHalfLength;
+    if (away > 0) {
+      const width = bandWidthAt(x, dz >= 0 ? 1 : -1);
+      if (away > width + 0.30) continue;
+      if (away > width) {                            // 外沿以外只留零星散石
+        if (pseudoRandom(x * 5.7 + z * 2.1) > 0.20) continue;
+      }
+    }
+    // 石板缝里保证填满，两侧留出疏密变化
+    const density = inStrip ? Math.max(0.94, pebbleDensityAt(x, z)) : pebbleDensityAt(x, z);
+    if (pseudoRandom(x * 9.3 + z * 4.4) > density) continue;
+    pebblePlacements.push([x, z, pseudoRandom(x * 5.1 + z * 2.3)]);
+  }
+}
+
+const pebbleGeometry = new THREE.SphereGeometry(1, 9, 6);   // 压扁成扁椭球
+const pebbleMaterial = new THREE.MeshStandardMaterial({
+  roughness: 0.88,
+  metalness: 0.0
+});
+const pebbleMesh = new THREE.InstancedMesh(
+  pebbleGeometry, pebbleMaterial, pebblePlacements.length
+);
+pebbleMesh.castShadow = true;
+pebbleMesh.receiveShadow = true;
+
+const pebblePalette = [0x6F6A5E, 0x7D786C, 0x5C584E, 0x8A8578, 0x66625A];
+const pebbleDummy = new THREE.Object3D();
+const pebbleColor = new THREE.Color();
+
+pebblePlacements.forEach(([x, z, seed], index) => {
+  const sx = 0.050 + 0.035 * seed;
+  const sy = sx * (0.40 + 0.18 * pseudoRandom(seed * 3.1));
+  const sz = sx * (0.80 + 0.35 * pseudoRandom(seed * 5.7));
+  pebbleDummy.position.set(x, terrainHeight(x, z) + sy * 0.35, z);
+  pebbleDummy.rotation.set(0, pseudoRandom(seed * 11.3) * Math.PI * 2, 0);
+  pebbleDummy.scale.set(sx, sy, sz);
+  pebbleDummy.updateMatrix();
+  pebbleMesh.setMatrixAt(index, pebbleDummy.matrix);
+  pebbleColor.setHex(pebblePalette[Math.floor(seed * pebblePalette.length) % pebblePalette.length]);
+  pebbleMesh.setColorAt(index, pebbleColor);
+});
+pebbleMesh.instanceColor.needsUpdate = true;
+scene.add(pebbleMesh);
+
+// ---------------------------------------------------------------- 歇脚地：长条石板地板
+// 台地内圈（墙内侧）铺长条石板：单条 1.1（X）× 0.35（Z）× 0.05，
+// 横着一排排铺、每排竖缝错开，缝里露出深色铺底。
+const TERRACE_INNER = { x0: 1.2, x1: 9.8, z0: -8.67, z1: -2.05 };
+
+// 深色铺底：贴着台地地面的一层暗色面，让板缝看起来是深的
+const terraceBedGeometry = (() => {
+  const segX = 64;
+  const segZ = 48;
+  const nx = segX + 1;
+  const positions = [];
+  const indices = [];
+  for (let i = 0; i <= segZ; i++) {
+    const z = TERRACE_INNER.z0 + ((TERRACE_INNER.z1 - TERRACE_INNER.z0) * i) / segZ;
+    for (let j = 0; j <= segX; j++) {
+      const x = TERRACE_INNER.x0 + ((TERRACE_INNER.x1 - TERRACE_INNER.x0) * j) / segX;
+      positions.push(x, terrainHeight(x, z) + 0.006, z);
+    }
+  }
+  for (let i = 0; i < segZ; i++) {
+    for (let j = 0; j < segX; j++) {
+      const a = i * nx + j;
+      const b = a + 1;
+      const c = a + nx;
+      const d = c + 1;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+  return geometry;
+})();
+
+const terraceBedMesh = new THREE.Mesh(
+  terraceBedGeometry,
+  new THREE.MeshStandardMaterial({ color: 0x3B372F, roughness: 1.0, metalness: 0.0 })
+);
+terraceBedMesh.receiveShadow = true;
+scene.add(terraceBedMesh);
+
+// 地砖：比原来更宽更长，铺法改成规整的错半块（running bond），砖缝 10cm
+const PLANK = { width: 1.35, depth: 0.5, thickness: 0.05, gap: 0.1 };
+const plankInstances = [];
+{
+  const rowPitch = PLANK.depth + PLANK.gap;
+  const tilePitch = PLANK.width + PLANK.gap;
+  const rows = Math.floor((TERRACE_INNER.z1 - TERRACE_INNER.z0 + PLANK.gap) / rowPitch);
+
+  for (let i = 0; i < rows; i++) {
+    const z = TERRACE_INNER.z1 - PLANK.depth / 2 - i * rowPitch;
+    const rowOffset = (i % 2) * tilePitch / 2;          // 隔一排错半块
+    for (let x = TERRACE_INNER.x0 - rowOffset; x < TERRACE_INNER.x1 - 1e-6; x += tilePitch) {
+      const x0 = Math.max(x, TERRACE_INNER.x0);
+      const x1 = Math.min(x + PLANK.width, TERRACE_INNER.x1);
+      const w = x1 - x0;
+      if (w < PLANK.width * 0.25) continue;
+      plankInstances.push([(x0 + x1) / 2, z, w, pseudoRandom(x * 3.1 + z * 5.7)]);
+    }
+  }
+}
+
+// 地砖：整块 / 半块两种尺寸，各两个粗糙纹理变体，实例按序号交替分到变体上
+const tileGeomFull = [
+  buildRoughBox(PLANK.width, PLANK.thickness, PLANK.depth, 6, 1, 3, 0.0045, 11.3),
+  buildRoughBox(PLANK.width, PLANK.thickness, PLANK.depth, 6, 1, 3, 0.0045, 24.7)
+];
+const halfTileWidth = (PLANK.width - PLANK.gap) / 2;
+const tileGeomHalf = [
+  buildRoughBox(halfTileWidth, PLANK.thickness, PLANK.depth, 3, 1, 3, 0.0045, 31.1),
+  buildRoughBox(halfTileWidth, PLANK.thickness, PLANK.depth, 3, 1, 3, 0.0045, 42.9)
+];
+
+const tilePalette = [0x6F6A5E, 0x767065, 0x686358, 0x7B766B, 0x635F56];
+const tileFull = [];
+const tileHalf = [];
+plankInstances.forEach((item) => {
+  (item[2] > PLANK.width * 0.85 ? tileFull : tileHalf).push(item);
+});
+
+[tileFull, tileHalf].forEach((items, groupIndex) => {
+  const geoms = groupIndex === 0 ? tileGeomFull : tileGeomHalf;
+  geoms.forEach((geometry, variant) => {
+    const subset = items.filter((_, i) => i % geoms.length === variant);
+    if (!subset.length) return;
+    const mesh = new THREE.InstancedMesh(
+      geometry,
+      new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.0, vertexColors: true }),
+      subset.length
+    );
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.userData.noOutline = true;      // 铺砖不再描边：砖缝和地缝本身已经交代了边界
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    subset.forEach(([x, z, , seed], index) => {
+      dummy.position.set(x, terrainHeight(x, z) + 0.028, z);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(index, dummy.matrix);
+      color.setHex(tilePalette[Math.floor(seed * tilePalette.length) % tilePalette.length]);
+      mesh.setColorAt(index, color);
+    });
+    mesh.instanceColor.needsUpdate = true;
+    scene.add(mesh);
+  });
+});
+
+// ---------------------------------------------------------------- 歇脚地：石砖矮墙
+// 从台地地面起 0.45 高、厚 0.2；逐块石砖错缝叠成三个层高，
+// 砖长 0.30–0.50、层高 0.13–0.16，块间留深色缝、墙顶略有高低错落。
+const WALL = {
+  height: 0.455,      // 0.45 露出地面 + 5mm 埋入地面，避免墙根出现缝
+  sink: 0.005,
+  thickness: 0.2,
+  joint: 0.025,
+  coreThickness: 0.16
+};
+
+// 南边（下边）靠左：从 x=1 往右 1.0m 处起，开口宽 1.2m
+const WALL_OPENING = { from: 2.0, to: 3.2 };
+
+const wallRuns = [
+  { axis: 'x', fixed: -1.95, from: 1.0, to: WALL_OPENING.from },   // 南 · 开口左
+  { axis: 'x', fixed: -1.95, from: WALL_OPENING.to, to: 10.0 },    // 南 · 开口右
+  { axis: 'z', fixed: 1.1, from: -8.67, to: -2.05 },               // 西（整边封死）
+  { axis: 'z', fixed: 9.9, from: -8.67, to: -2.05 },               // 东
+  { axis: 'x', fixed: -8.77, from: 1.2, to: 9.8 }                  // 北
+];
+
+const courseHeights = (() => {
+  const h0 = 0.148 + 0.008 * pseudoRandom(3.3);
+  const h1 = 0.148 + 0.008 * pseudoRandom(7.9);
+  return [h0, h1, WALL.height - h0 - h1];
+})();
+
+const brickInstances = [];
+
+wallRuns.forEach((run, runIndex) => {
+  const runLength = run.to - run.from;
+  const place = (along, length, layer, brickHeight, baseY) => {
+    const px = run.axis === 'x' ? along : run.fixed;
+    const pz = run.axis === 'x' ? run.fixed : along;
+    brickInstances.push({
+      x: px, z: pz,
+      y: baseY + brickHeight / 2,
+      alongAxis: run.axis,
+      length,
+      height: brickHeight,
+      seed: pseudoRandom(along * 11.3 + layer * 5.1 + runIndex * 3.7)
+    });
+  };
+
+  for (let layer = 0; layer < courseHeights.length; layer++) {
+    const layerHeight = courseHeights[layer];
+    let layerBase = 0;
+    for (let k = 0; k < layer; k++) layerBase += courseHeights[k];
+
+    let t = -0.28 * pseudoRandom(runIndex * 5.7 + layer * 2.3);   // 错缝起点
+    while (t < runLength) {
+      const brickLength = 0.28 + 0.22 * pseudoRandom(t * 17.1 + layer * 8.3 + runIndex * 4.1);
+      const a = Math.max(t, 0);
+      const b = Math.min(t + brickLength - WALL.joint, runLength);
+      if (b - a > 0.1) {
+        const along = run.from + (a + b) / 2;
+        const px = run.axis === 'x' ? along : run.fixed;
+        const pz = run.axis === 'x' ? run.fixed : along;
+        const groundY = terrainHeight(px, pz) - WALL.sink;
+        // 每块砖高度在层高上下浮动 ±6%，再带竖向错位 → 墙顶高低不齐
+        const brickHeight = layerHeight * (0.94 + 0.12 * pseudoRandom(along * 9.7 + layer * 2.9));
+        const rise = (pseudoRandom(along * 4.3 + layer * 6.1 + runIndex) - 0.5) * 0.024;
+        place(along, b - a, layer, brickHeight, groundY + layerBase + rise);
+      }
+      t += brickLength;
+    }
+  }
+});
+
+// 砖缝背后的深色芯墙（按层、按约 2.5m 分段贴合地面），让砖缝看起来是深的
+const wallCoreInstances = [];
+wallRuns.forEach((run, runIndex) => {
+  const runLength = run.to - run.from;
+  const chunks = Math.max(1, Math.round(runLength / 2.5));
+  for (let layer = 0; layer < courseHeights.length; layer++) {
+    let layerBase = 0;
+    for (let k = 0; k < layer; k++) layerBase += courseHeights[k];
+    for (let c = 0; c < chunks; c++) {
+      const t0 = run.from + (runLength * c) / chunks;
+      const t1 = run.from + (runLength * (c + 1)) / chunks;
+      const mid = (t0 + t1) / 2;
+      const px = run.axis === 'x' ? mid : run.fixed;
+      const pz = run.axis === 'x' ? run.fixed : mid;
+      const groundY = terrainHeight(px, pz) - WALL.sink - 0.01;
+      wallCoreInstances.push({
+        x: px, z: pz,
+        y: groundY + layerBase + courseHeights[layer] / 2,
+        alongAxis: run.axis,
+        length: t1 - t0,
+        height: courseHeights[layer] * 1.02
+      });
+    }
+  }
+});
+
+// 石砖：四种粗糙纹理变体（砖面有起伏、明暗碎面），实例按序号分到变体上
+const BRICK_GEOM = { length: 0.42, height: 0.15, depth: WALL.thickness };
+const brickGeoms = [];
+for (let v = 0; v < 4; v++) {
+  brickGeoms.push(buildRoughBox(
+    BRICK_GEOM.length, BRICK_GEOM.height, BRICK_GEOM.depth,
+    3, 2, 2, 0.0035, 5.1 + v * 13.7
+  ));
+}
+
+const brickPalette = [0x6E6A60, 0x7A756B, 0x63605A, 0x85806F, 0x5C5952, 0x74705F];
+brickGeoms.forEach((geometry, variant) => {
+  const subset = brickInstances.filter((_, i) => i % brickGeoms.length === variant);
+  if (!subset.length) return;
+  const mesh = new THREE.InstancedMesh(
+    geometry,
+    new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0.0, vertexColors: true }),
+    subset.length
+  );
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  const dummy = new THREE.Object3D();
+  const color = new THREE.Color();
+  subset.forEach((brick, index) => {
+    dummy.position.set(
+      brick.x + (pseudoRandom(brick.seed * 3.3) - 0.5) * 0.014,
+      brick.y,
+      brick.z + (pseudoRandom(brick.seed * 7.1) - 0.5) * 0.014
+    );
+    const yaw = brick.alongAxis === 'x' ? 0 : Math.PI / 2;
+    dummy.rotation.set(0, yaw + (pseudoRandom(brick.seed * 5.9) - 0.5) * 0.02, 0);
+    dummy.scale.set(brick.length / BRICK_GEOM.length, brick.height / BRICK_GEOM.height, 1);
+    dummy.updateMatrix();
+    mesh.setMatrixAt(index, dummy.matrix);
+    color.setHex(brickPalette[Math.floor(brick.seed * brickPalette.length) % brickPalette.length]);
+    mesh.setColorAt(index, color);
+  });
+  mesh.instanceColor.needsUpdate = true;
+  scene.add(mesh);
+});
+
+const wallCoreMesh = new THREE.InstancedMesh(
+  new THREE.BoxGeometry(1, 1, 1),
+  new THREE.MeshStandardMaterial({ color: 0x39352D, roughness: 1.0, metalness: 0.0 }),
+  wallCoreInstances.length
+);
+{
+  const dummy = new THREE.Object3D();
+  wallCoreInstances.forEach((core, index) => {
+    dummy.position.set(core.x, core.y, core.z);
+    dummy.rotation.set(0, 0, 0);
+    if (core.alongAxis === 'x') {
+      dummy.scale.set(core.length, core.height, WALL.coreThickness);
+    } else {
+      dummy.scale.set(WALL.coreThickness, core.height, core.length);
+    }
+    dummy.updateMatrix();
+    wallCoreMesh.setMatrixAt(index, dummy.matrix);
+  });
+}
+scene.add(wallCoreMesh);
+
+// ---------------------------------------------------------------- 通向开口的小道
+// 从主石板路「从左数第五块」起，按主路的摆法（一块块 0.6×1.2 的石板，窄边沿路、长边横跨，
+// 缝里填鹅卵石、两侧铺石子边），沿一条弧线接到歇脚地开口，不走直线。
+const SPUR = {
+  startSlabIndex: 4,      // 从左数第五块（0 起算第 4 块）
+  startZ: 4.6,            // 主路北侧鹅卵石带外缘
+  end: [2.6, -2.07],       // 开口中线、台地地板边缘
+  bow: 2.6,               // 弧线向东南鼓出的量
+  slabPitch: 1.12,        // 沿弧线每块石板的间距（石板 0.6 + 缝 0.52）
+  pebbleMargin: 0.05      // 石板外沿到石子带的间隙
+};
+
+{
+  const ax = slabCentersX[SPUR.startSlabIndex];
+  const az = SPUR.startZ;
+  const bx = SPUR.end[0];
+  const bz = SPUR.end[1];
+
+  // 二次贝塞尔：控制点 = 起终点中点 + 横向偏移，形成弧线
+  const midX = (ax + bx) / 2;
+  const midZ = (az + bz) / 2;
+  const d0x = bx - ax;
+  const d0z = bz - az;
+  const d0 = Math.hypot(d0x, d0z);
+  const ctrlX = midX - (d0z / d0) * SPUR.bow;
+  const ctrlZ = midZ + (d0x / d0) * SPUR.bow;
+
+  const curvePoint = (t) => {
+    const m = 1 - t;
+    return [
+      m * m * ax + 2 * m * t * ctrlX + t * t * bx,
+      m * m * az + 2 * m * t * ctrlZ + t * t * bz
+    ];
+  };
+  const curveTangent = (t) => {
+    const m = 1 - t;
+    const dx = 2 * m * (ctrlX - ax) + 2 * t * (bx - ctrlX);
+    const dz = 2 * m * (ctrlZ - az) + 2 * t * (bz - ctrlZ);
+    const l = Math.hypot(dx, dz) || 1;
+    return [dx / l, dz / l];
+  };
+
+  // 弧长表（按等弧长取点，石板间距才均匀）
+  const SAMPLES = 240;
+  const arcS = [0];
+  const arcT = [0];
+  let prevPoint = curvePoint(0);
+  for (let i = 1; i <= SAMPLES; i++) {
+    const t = i / SAMPLES;
+    const p = curvePoint(t);
+    arcS.push(arcS[i - 1] + Math.hypot(p[0] - prevPoint[0], p[1] - prevPoint[1]));
+    arcT.push(t);
+    prevPoint = p;
+  }
+  const arcLength = arcS[SAMPLES];
+
+  const tAt = (s) => {
+    if (s <= 0) return 0;
+    if (s >= arcLength) return 1;
+    let lo = 0;
+    let hi = SAMPLES;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (arcS[mid] < s) lo = mid + 1; else hi = mid;
+    }
+    const i = Math.max(1, lo);
+    const s0 = arcS[i - 1];
+    const s1 = arcS[i];
+    const w = (s - s0) / Math.max(1e-6, s1 - s0);
+    return arcT[i - 1] + (arcT[i] - arcT[i - 1]) * w;
+  };
+  // 弧长 s、横向偏移 v → 世界坐标 + 该处切向
+  const atCurve = (s, v) => {
+    const t = tAt(s);
+    const p = curvePoint(t);
+    const tg = curveTangent(t);
+    return [p[0] + tg[1] * v, p[1] - tg[0] * v, tg[0], tg[1]];
+  };
+
+  // ---- 石板：一列，窄边沿路、长边横跨（和主路同一摆法），逐块贴坡
+  const normal = new THREE.Vector3();
+  const along = new THREE.Vector3();
+  const across = new THREE.Vector3();
+  const basis = new THREE.Matrix4();
+
+  const slabS = [];
+  for (let s = 0.6; s < arcLength - 0.25; s += SPUR.slabPitch) slabS.push(s);
+
+  const fitCurvePlane = (px, pz, tx, tz, halfAlong, halfAcross) => {
+    const perpX = tz;
+    const perpZ = -tx;
+    const corner = (su, sv) => {
+      const x = px + su * tx + sv * perpX;
+      const z = pz + su * tz + sv * perpZ;
+      return [x, z, terrainHeight(x, z)];
+    };
+    const a = corner(-halfAlong, -halfAcross);
+    const b = corner(halfAlong, -halfAcross);
+    const c = corner(-halfAlong, halfAcross);
+    const d = corner(halfAlong, halfAcross);
+    const slopeAlong = ((b[2] + d[2]) - (a[2] + c[2])) / (4 * halfAlong);
+    const slopeAcross = ((c[2] + d[2]) - (a[2] + b[2])) / (4 * halfAcross);
+    normal.set(
+      -(slopeAlong * tx + slopeAcross * perpX),
+      1,
+      -(slopeAlong * tz + slopeAcross * perpZ)
+    ).normalize();
+    return (a[2] + b[2] + c[2] + d[2]) / 4;
+  };
+
+  slabS.forEach((s, index) => {
+    const [x, z, tx, tz] = atCurve(s, (pseudoRandom(index * 4.7 + 2.3) - 0.5) * 0.04);
+    const halfAlong = PATH.slabWidth / 2;      // 0.3：窄边沿路
+    const halfAcross = PATH.slabLength / 2;    // 0.6：长边横跨
+    const centerHeight = fitCurvePlane(x, z, tx, tz, halfAlong, halfAcross);
+    const y = centerHeight + (PATH.slabThickness / 2) * normal.y - 0.018;
+
+    along.set(tx, 0, tz);
+    along.addScaledVector(normal, -along.dot(normal)).normalize();
+    across.crossVectors(along, normal).normalize();
+    basis.makeBasis(along, normal, across);
+
+    const slabMaterial = new THREE.MeshStandardMaterial({
+      color: slabPalette[(index + 1) % slabPalette.length],
+      roughness: 0.9,
+      metalness: 0.0,
+      vertexColors: true
+    });
+    const slab = new THREE.Mesh(buildSlabGeometry(index * 3.7 + 63), slabMaterial);
+    slab.quaternion.setFromRotationMatrix(basis);
+    slab.position.set(x, y, z);
+    slab.castShadow = true;
+    slab.receiveShadow = true;
+    attachSlabSheen(slab, PATH.slabLength * 0.62, PATH.slabWidth * 0.62, PATH.slabThickness / 2 + 0.007, index * 3.7 + 71);
+    scene.add(slab);
+  });
+
+  // ---- 鹅卵石：石板缝里填满 + 两侧铺石子，外沿随噪声不齐
+  const spurPebbles = [];
+  const step = 0.13;
+  const slabHalfAcross = PATH.slabLength / 2;
+
+  for (let s = 0; s <= arcLength; s += step) {
+    for (let v = -1.3; v <= 1.3; v += step) {
+      const js = s + (pseudoRandom(s * 13.1 + v * 7.7 + 71.3) - 0.5) * step * 0.95;
+      const jv = v + (pseudoRandom(s * 3.3 + v * 19.9 + 37.1) - 0.5) * step * 0.95;
+      if (js < 0 || js > arcLength) continue;
+
+      const av = Math.abs(jv);
+      let onSlab = false;
+      for (const t of slabS) {
+        if (Math.abs(js - t) < PATH.slabWidth / 2 + 0.02) { onSlab = true; break; }
+      }
+      if (onSlab && av < slabHalfAcross + 0.02) continue;
+
+      const edge = slabHalfAcross + SPUR.pebbleMargin
+        + 0.45 * valueNoise(js * 0.6 + 31.7, 9.1);
+      if (av > edge + 0.3) continue;
+      if (av > edge && pseudoRandom(js * 5.7 + jv * 2.1) > 0.2) continue;
+
+      const [wx, wz] = atCurve(js, jv);
+      const density = av < slabHalfAcross + SPUR.pebbleMargin
+        ? Math.max(0.92, pebbleDensityAt(wx, wz))
+        : Math.max(0.5, pebbleDensityAt(wx, wz));
+      if (pseudoRandom(js * 9.3 + jv * 4.4) > density) continue;
+
+      spurPebbles.push([wx, wz, pseudoRandom(wx * 5.1 + wz * 2.3)]);
+    }
+  }
+
+  const spurPebbleMesh = new THREE.InstancedMesh(
+    pebbleGeometry,
+    pebbleMaterial,
+    spurPebbles.length
+  );
+  spurPebbleMesh.userData.noOutline = true;
+  spurPebbleMesh.castShadow = true;
+  spurPebbleMesh.receiveShadow = true;
+  {
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    spurPebbles.forEach(([x, z, seed], index) => {
+      const sx = 0.050 + 0.035 * seed;
+      const sy = sx * (0.40 + 0.18 * pseudoRandom(seed * 3.1));
+      const sz = sx * (0.80 + 0.35 * pseudoRandom(seed * 5.7));
+      dummy.position.set(x, terrainHeight(x, z) + sy * 0.35, z);
+      dummy.rotation.set(0, pseudoRandom(seed * 11.3) * Math.PI * 2, 0);
+      dummy.scale.set(sx, sy, sz);
+      dummy.updateMatrix();
+      spurPebbleMesh.setMatrixAt(index, dummy.matrix);
+      color.setHex(pebblePalette[Math.floor(seed * pebblePalette.length) % pebblePalette.length]);
+      spurPebbleMesh.setColorAt(index, color);
+    });
+    spurPebbleMesh.instanceColor.needsUpdate = true;
+  }
+  scene.add(spurPebbleMesh);
+}
+
+// ---------------------------------------------------------------- 歇脚地：桌、椅、伞
+// 两张小方桌对角放，桌心穿出遮阳伞；8 把黑/白铁艺镂空竖条椅按规格摆位，角度零乱，
+// 右上角单放一把白的。整体是"刚有人坐完起身走了"的样子。
+const TERRACE_TILE_TOP = 0.053;                        // 地砖面比台地地面高出的量
+const tileFloorY = (x, z) => terrainHeight(x, z) + TERRACE_TILE_TOP;
+
+// ---- 桌子：0.75 × 0.75，高 0.7
+const TABLE = { size: 1.1, height: 0.78, top: 0.045, leg: 0.06 };
+const TABLE_SPOTS = [[2.95, -6.72], [8.0, -3.62]];        // 左上、右下，对角
+
+const tableTopGeometry = new THREE.BoxGeometry(TABLE.size, TABLE.top, TABLE.size);
+tableTopGeometry.translate(0, TABLE.height - TABLE.top / 2, 0);
+
+const tableFrameGeometry = (() => {
+  const parts = [];
+  const inset = TABLE.size / 2 - TABLE.leg / 2 - 0.015;
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      const leg = new THREE.BoxGeometry(TABLE.leg, TABLE.height - TABLE.top, TABLE.leg);
+      leg.translate(sx * inset, (TABLE.height - TABLE.top) / 2, sz * inset);
+      parts.push(leg);
+    }
+  }
+  for (const sz of [-1, 1]) {
+    const rail = new THREE.BoxGeometry(TABLE.size - 0.06, 0.05, 0.025);
+    rail.translate(0, TABLE.height - TABLE.top - 0.028, sz * (TABLE.size / 2 - 0.045));
+    parts.push(rail);
+  }
+  for (const sx of [-1, 1]) {
+    const rail = new THREE.BoxGeometry(0.025, 0.05, TABLE.size - 0.06);
+    rail.translate(sx * (TABLE.size / 2 - 0.045), TABLE.height - TABLE.top - 0.028, 0);
+    parts.push(rail);
+  }
+  return mergeGeometries(parts);
+})();
+
+{
+  const topMesh = new THREE.InstancedMesh(
+    tableTopGeometry,
+    new THREE.MeshStandardMaterial({ color: 0xDCD8CC, roughness: 0.8, metalness: 0.06 }),
+    TABLE_SPOTS.length
+  );
+  const frameMesh = new THREE.InstancedMesh(
+    tableFrameGeometry,
+    new THREE.MeshStandardMaterial({ color: 0x2A2A2E, roughness: 0.5, metalness: 0.4 }),
+    TABLE_SPOTS.length
+  );
+  const dummy = new THREE.Object3D();
+  TABLE_SPOTS.forEach(([x, z], index) => {
+    dummy.position.set(x, tileFloorY(x, z), z);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    topMesh.setMatrixAt(index, dummy.matrix);
+    frameMesh.setMatrixAt(index, dummy.matrix);
+  });
+  topMesh.castShadow = true;
+  topMesh.receiveShadow = true;
+  frameMesh.castShadow = true;
+  frameMesh.receiveShadow = true;
+  scene.add(topMesh, frameMesh);
+}
+
+// ---- 遮阳伞：杆从桌心穿出，伞面半径 1.1，顶高约 2.1
+const UMBRELLA = {
+  poleRadius: 0.045,
+  poleHeight: 2.45,
+  canopyRadius: 1.45,
+  canopyHeight: 0.52,
+  canopyBottom: 1.95
+};
+
+{
+  const poleGeometry = new THREE.CylinderGeometry(
+    UMBRELLA.poleRadius, UMBRELLA.poleRadius, UMBRELLA.poleHeight, 8
+  );
+  poleGeometry.translate(0, UMBRELLA.poleHeight / 2, 0);
+
+  const canopyGeometry = new THREE.ConeGeometry(
+    UMBRELLA.canopyRadius, UMBRELLA.canopyHeight, 8, 1
+  );
+  canopyGeometry.translate(0, UMBRELLA.canopyBottom + UMBRELLA.canopyHeight / 2, 0);
+
+  const poleMesh = new THREE.InstancedMesh(
+    poleGeometry,
+    new THREE.MeshStandardMaterial({ color: 0x24242A, roughness: 0.5, metalness: 0.45 }),
+    TABLE_SPOTS.length
+  );
+  const canopyMesh = new THREE.InstancedMesh(
+    canopyGeometry,
+    new THREE.MeshStandardMaterial({
+      color: 0xCFC8B6, roughness: 0.85, metalness: 0.0, side: THREE.DoubleSide
+    }),
+    TABLE_SPOTS.length
+  );
+  const dummy = new THREE.Object3D();
+  TABLE_SPOTS.forEach(([x, z], index) => {
+    dummy.position.set(x, tileFloorY(x, z), z);
+    dummy.rotation.set(0, 0.3927 * index, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    poleMesh.setMatrixAt(index, dummy.matrix);
+    canopyMesh.setMatrixAt(index, dummy.matrix);
+  });
+  poleMesh.castShadow = true;
+  canopyMesh.castShadow = true;
+  canopyMesh.receiveShadow = true;
+  scene.add(poleMesh, canopyMesh);
+}
+
+// ---- 椅子：细铁艺框架，座面为前后向细条，椅背 7 根竖细条、条间镂空，无扶手无坐垫
+const CHAIR = { seat: 0.54, seatHeight: 0.48, backHeight: 1.02, bar: 0.026 };
+
+const chairGeometry = (() => {
+  const parts = [];
+  const add = (w, h, d, x, y, z) => {
+    const g = new THREE.BoxGeometry(w, h, d);
+    g.translate(x, y, z);
+    parts.push(g);
+  };
+  const s = CHAIR.seat;
+  const half = s / 2;
+  const bar = CHAIR.bar;
+  const railY = CHAIR.seatHeight;
+
+  // 四条腿
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      add(bar, CHAIR.seatHeight, bar, sx * (half - bar / 2), CHAIR.seatHeight / 2, sz * (half - bar / 2));
+    }
+  }
+  // 座面外框
+  add(s, bar, bar, 0, railY, -half + bar / 2);
+  add(s, bar, bar, 0, railY, half - bar / 2);
+  add(bar, bar, s, -half + bar / 2, railY, 0);
+  add(bar, bar, s, half - bar / 2, railY, 0);
+  // 座面：前后向细条
+  for (let i = 0; i < 5; i++) {
+    const x = -half + 0.055 + i * ((s - 0.11) / 4);
+    add(0.014, 0.012, s - 0.06, x, railY + 0.013, 0);
+  }
+  // 椅背：两立柱 + 顶横杆 + 7 根竖细条
+  const backZ = half - bar / 2;
+  for (const sx of [-1, 1]) {
+    add(bar, CHAIR.backHeight - CHAIR.seatHeight, bar,
+      sx * (half - bar / 2), (CHAIR.seatHeight + CHAIR.backHeight) / 2, backZ);
+  }
+  add(s, bar, bar, 0, CHAIR.backHeight, backZ);
+  for (let i = 0; i < 7; i++) {
+    const x = -half + 0.05 + i * ((s - 0.1) / 6);
+    add(0.013, CHAIR.backHeight - CHAIR.seatHeight - bar * 2, 0.013,
+      x, (CHAIR.seatHeight + CHAIR.backHeight) / 2, backZ);
+  }
+  return mergeGeometries(parts);
+})();
+
+const CHAIR_BLACK = 0x1B1B1E;
+const CHAIR_WHITE = 0xE9E9E4;
+
+// face 是椅面朝向；skew 是那点"歪"；"刚有人起身走了"的零乱感
+const CHAIR_SPOTS = [
+  { x: 2.90, z: -5.62, face: [0, -1], skew: 0.17, color: CHAIR_BLACK },                       // 左上桌·前，从伞影里拖出来、朝北对着桌子
+  { x: 1.95, z: -6.72, face: [1, 0], skew: 0.31, color: CHAIR_WHITE },                       // 左上桌·西，朝东贴桌，歪 18°
+  { x: 3.70, z: -2.72, face: [-0.6, -0.8], skew: 0.55, color: CHAIR_BLACK },                 // 挪到左下角靠南，斜朝西北桌子那边
+  { x: 9.05, z: -3.62, face: [-1, 0], skew: 0.09, color: CHAIR_WHITE },                      // 右下桌·东，朝西端正，歪 5°
+  { x: 8.00, z: -2.57, face: [0, -1], skew: 0.49, color: CHAIR_BLACK },                      // 右下桌·南，朝北拉开最远，歪 28°
+  { x: 8.00, z: -4.67, face: [0, 1], skew: 0.21, color: CHAIR_WHITE },                       // 右下桌·北，朝南，歪 12°
+  { x: 1.85, z: -3.42, face: [0.88, -0.47], skew: 0.30, color: CHAIR_BLACK },                // 挪到左下角靠西，斜朝场地中心
+  { x: 9.05, z: -7.62, face: [-0.845, 0.535], skew: 0.0, color: CHAIR_WHITE }                // 右上角单放，椅面斜朝西南
+];
+
+{
+  const groups = [[], []];
+  CHAIR_SPOTS.forEach((spot) => {
+    const yaw = Math.atan2(-spot.face[0], -spot.face[1]) + spot.skew;
+    groups[spot.color === CHAIR_BLACK ? 0 : 1].push({ ...spot, yaw });
+  });
+
+  groups.forEach((list, index) => {
+    if (!list.length) return;
+    const mesh = new THREE.InstancedMesh(
+      chairGeometry,
+      new THREE.MeshStandardMaterial({
+        color: index === 0 ? CHAIR_BLACK : CHAIR_WHITE,
+        roughness: 0.45,
+        metalness: 0.35
+      }),
+      list.length
+    );
+    const dummy = new THREE.Object3D();
+    list.forEach((spot, i) => {
+      dummy.position.set(spot.x, tileFloorY(spot.x, spot.z), spot.z);
+      dummy.rotation.set(0, spot.yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    });
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.userData.noOutline = true;      // 椅子不描边：细铁条描边会糊成一团
+    scene.add(mesh);
+  });
+}
+
+// ---------------------------------------------------------------- 北侧的楼
+// 贴草地北边的一栋楼的体量：朝南是一整面完整的赤褐色侧壁，无窗、无门、无任何开口；
+// 只用屋顶出檐的轮廓和转角进深让人看出它是一栋楼，不是一面孤墙。
+const BUILDING_MATERIALS = {};
+const BUILDING = {
+  x0: -10.0, x1: 10.0,
+  z0: -10.0, z1: -8.85,
+  baseY: 0.0,
+  topY: 7.0,
+  roofThickness: 0.28,
+  roofOverhang: 0.0
+};
+
+{
+  const width = BUILDING.x1 - BUILDING.x0;
+  const depth = BUILDING.z1 - BUILDING.z0;
+  const height = BUILDING.topY - BUILDING.baseY;
+  const cx = (BUILDING.x0 + BUILDING.x1) / 2;
+  const cz = (BUILDING.z0 + BUILDING.z1) / 2;
+
+  const wall = new THREE.Mesh(
+    new THREE.BoxGeometry(width, height, depth),
+    new THREE.MeshStandardMaterial({ color: 0x5D3226, roughness: 0.96, metalness: 0.0 })
+  );
+  wall.position.set(cx, BUILDING.baseY + height / 2, cz);
+  BUILDING_MATERIALS.wall = wall.material;
+  wall.castShadow = true;
+  wall.receiveShadow = true;
+  scene.add(wall);
+
+  // 屋顶：一圈略微出挑的檐口，形成屋顶轮廓线
+  const roof = new THREE.Mesh(
+    new THREE.BoxGeometry(
+      width + BUILDING.roofOverhang * 2,
+      BUILDING.roofThickness,
+      depth + BUILDING.roofOverhang * 2
+    ),
+    new THREE.MeshStandardMaterial({ color: 0x43241A, roughness: 0.9, metalness: 0.0 })
+  );
+  roof.position.set(cx, BUILDING.topY + BUILDING.roofThickness / 2, cz + 0.02);
+  BUILDING_MATERIALS.roof = roof.material;
+  roof.castShadow = true;
+  roof.receiveShadow = true;
+  scene.add(roof);
+
+  // 墙脚勒脚：压深一档，让楼"坐"在地上
+  const plinth = new THREE.Mesh(
+    new THREE.BoxGeometry(width + 0.1, 0.85, depth + 0.1),
+    new THREE.MeshStandardMaterial({ color: 0x3B1D14, roughness: 0.95, metalness: 0.0 })
+  );
+  plinth.position.set(cx, 0.425, cz);
+  BUILDING_MATERIALS.plinth = plinth.material;
+  plinth.castShadow = true;
+  plinth.receiveShadow = true;
+  scene.add(plinth);
+}
+
+// ---------------------------------------------------------------- 西北角的树与草丛
+// 只在西北空地稀疏地种：3 棵树（高矮错开）+ 7 丛草丛；不进歇脚地、不挨石板路。
+const barkMaterial = new THREE.MeshStandardMaterial({ color: 0x2E241B, roughness: 1.0, metalness: 0.0 });
+const leafMaterial = new THREE.MeshStandardMaterial({ color: 0x27412A, roughness: 1.0, metalness: 0.0 });
+// 樱花树用的粉色花冠
+const blossomMaterial = new THREE.MeshStandardMaterial({ color: 0xC4899E, roughness: 1.0, metalness: 0.0 });
+
+const TREE_SPOTS = [
+  { x: -8.4, z: -6.2, height: 4.6, crown: 1.08, lean: 0.06 },
+  { x: -4.6, z: -7.2, height: 3.8, crown: 0.94, lean: -0.05 },
+  { x: -5.4, z: -1.8, height: 4.4, crown: 1.02, lean: 0.03 },
+  { x: -8.6, z: -2.4, height: 3.6, crown: 0.90, lean: -0.04 },
+  { x: -7.2, z: 2.6, height: 4.0, crown: 0.88, lean: 0.05 },
+  { x: -1.3, z: -5.3, height: 4.6, crown: 1.05, lean: 0.04 },
+  { x: -2.4, z: 2.2, height: 4.2, crown: 1.00, lean: -0.05 }
+];
+
+TREE_SPOTS.forEach((spot, index) => {
+  const groundY = terrainHeight(spot.x, spot.z);
+  const trunkHeight = spot.height * 0.58;
+
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.082, 0.148, trunkHeight, 7),
+    barkMaterial
+  );
+  trunk.position.set(spot.x, groundY + trunkHeight / 2, spot.z);
+  trunk.castShadow = true;
+  trunk.receiveShadow = true;
+  scene.add(trunk);
+
+  // 2–3 团球状树冠，大小不一，错开高度
+  const crownBase = groundY + trunkHeight;
+  const twist = index * 1.37;
+  const blobs = [
+    [0.0, 0.58, 0.0, 1.0],
+    [0.62, 0.14, 0.2 + (index % 2) * 0.12, 0.66],
+    [-0.52, 0.88, -0.28, 0.58]
+  ];
+  blobs.forEach(([bx, by, bz, bs], blobIndex) => {
+    const radius = spot.crown * bs;
+    const blob = new THREE.Mesh(new THREE.IcosahedronGeometry(radius, 1), spot.blossom ? blossomMaterial : leafMaterial);
+    blob.position.set(
+      spot.x + (bx * Math.cos(twist) - bz * Math.sin(twist)) * spot.crown + spot.lean * spot.height,
+      crownBase + by * spot.crown,
+      spot.z + (bx * Math.sin(twist) + bz * Math.cos(twist)) * spot.crown
+    );
+    blob.rotation.set(blobIndex * 0.8 + twist, blobIndex * 1.7, blobIndex * 0.5);
+    blob.castShadow = true;
+    blob.receiveShadow = true;
+    scene.add(blob);
+  });
+});
+
+const BUSH_SPOTS = [
+  { x: -9.0, z: -5.0, radius: 0.64, height: 0.86 },
+  { x: -7.2, z: -7.8, radius: 0.22, height: 0.28 },
+  { x: -4.2, z: -5.4, radius: 0.58, height: 0.78 },
+  { x: -6.4, z: -2.8, radius: 0.40, height: 0.50 },
+  { x: -9.2, z: -1.2, radius: 0.26, height: 0.32 },
+  { x: -8.0, z: 0.4, radius: 0.46, height: 0.58 },
+  { x: -3.4, z: -2.4, radius: 0.30, height: 0.36 },
+  { x: -2.4, z: -5.6, radius: 0.44, height: 0.56 },
+  { x: -5.6, z: 1.2, radius: 0.66, height: 0.88 },
+  { x: -8.8, z: -7.4, radius: 0.20, height: 0.26 },
+  { x: -6.6, z: -0.6, radius: 0.28, height: 0.34 },
+  { x: -3.2, z: 1.6, radius: 0.42, height: 0.54 },
+  { x: -9.4, z: -3.0, radius: 0.36, height: 0.46 },
+  { x: -2.2, z: -1.4, radius: 0.24, height: 0.30 },
+  { x: 5.3, z: 2.4, radius: 0.52, height: 0.66 },
+  { x: 8.3, z: 3.6, radius: 0.36, height: 0.46 }
+];
+
+// ---------------------------------------------------------------- 歇脚地下方：长椅 + 垃圾桶
+// 台地南坡下方、主道北侧的小憩角落，给东南角补一点生活气息。
+const BENCH = { x: 6.5, z: 3.3 };
+{
+  const groundY = terrainHeight(BENCH.x, BENCH.z);
+  const woodMaterial = new THREE.MeshStandardMaterial({ color: 0x8A6A45, roughness: 0.85, metalness: 0.0 });
+  const ironMaterial = new THREE.MeshStandardMaterial({ color: 0x2A2C32, roughness: 0.55, metalness: 0.35 });
+
+  const put = (geometry, material, x, y, z, rotY = 0) => {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(BENCH.x + x, groundY + y, BENCH.z + z);
+    mesh.rotation.y = rotY;
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    return mesh;
+  };
+
+  // 两侧铸铁腿
+  [-0.78, 0.78].forEach((x) => {
+    put(new THREE.BoxGeometry(0.08, 0.42, 0.5), ironMaterial, x, 0.21, 0);
+    put(new THREE.BoxGeometry(0.08, 0.52, 0.08), ironMaterial, x, 0.62, -0.2);   // 靠背立柱
+  });
+  // 坐板 4 条
+  [-0.18, -0.06, 0.06, 0.18].forEach((z) => {
+    put(new THREE.BoxGeometry(1.68, 0.05, 0.1), woodMaterial, 0, 0.44, z);
+  });
+  // 靠背 3 条
+  [0.56, 0.72, 0.88].forEach((y) => {
+    put(new THREE.BoxGeometry(1.68, 0.07, 0.06), woodMaterial, 0, y, -0.22);
+  });
+
+  // 旁边的垃圾桶
+  const binMaterial = new THREE.MeshStandardMaterial({ color: 0x3E4A3C, roughness: 0.7, metalness: 0.2 });
+  const binX = BENCH.x + 1.35;
+  const binZ = BENCH.z - 0.35;
+  const binY = terrainHeight(binX, binZ);
+  const bin = new THREE.Mesh(new THREE.CylinderGeometry(0.21, 0.18, 0.62, 14), binMaterial);
+  bin.position.set(binX, binY + 0.31, binZ);
+  bin.castShadow = true;
+  bin.receiveShadow = true;
+  scene.add(bin);
+  const lid = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.23, 0.05, 14), binMaterial);
+  lid.position.set(binX, binY + 0.65, binZ);
+  lid.castShadow = true;
+  lid.receiveShadow = true;
+  scene.add(lid);
+}
+
+BUSH_SPOTS.forEach((spot, index) => {
+  const bush = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1), leafMaterial);
+  bush.scale.set(spot.radius, spot.height * 0.5, spot.radius * 0.9);
+  bush.position.set(spot.x, terrainHeight(spot.x, spot.z) + spot.height * 0.34, spot.z);
+  bush.rotation.y = index * 1.71;
+  bush.castShadow = true;
+  bush.receiveShadow = true;
+  scene.add(bush);
+});
+
+// ---------------------------------------------------------------- 草地上的草簇与小野花
+// 二次元的草地不是一块平涂：撒一层细草簇 + 小色点花，近看有颗粒，远看还是成片色块。
+const SPUR_SAMPLES = [
+  [-4.9, 4.6], [-2.4, 3.7], [-0.3, 2.2], [1.4, 0.3], [2.6, -2.07]
+];
+
+function isOpenLawn(x, z) {
+  if (z < -8.5) return false;                       // 楼体占位
+  if (x > 0.9 && z > -8.8) return false;            // 歇脚地
+  if (z > 4.2 && z < 7.8) return false;             // 石板路与鹅卵石带
+  for (let i = 0; i < SPUR_SAMPLES.length; i++) {
+    const dx = x - SPUR_SAMPLES[i][0];
+    const dz = z - SPUR_SAMPLES[i][1];
+    if (dx * dx + dz * dz < 2.1) return false;      // 小道带
+  }
+  return Math.abs(x) < 9.3 && Math.abs(z) < 9.3;
+}
+
+const tuftMaterial = new THREE.MeshStandardMaterial({ color: 0x4C7A3A, roughness: 1.0, metalness: 0.0, side: THREE.DoubleSide });
+const FLOWER_TINTS = [0xFCF3DC, 0xF8CBDB, 0xF7E9AE];
+const flowerMaterials = FLOWER_TINTS.map((hex) => {
+  const material = new THREE.MeshStandardMaterial({ color: hex, roughness: 0.9, metalness: 0.0 });
+  material.userData.dayColor = hex;
+  return material;
+});
+
+{
+  const dummy = new THREE.Object3D();
+
+  // 草簇
+  const tuftGeometry = new THREE.ConeGeometry(0.05, 0.2, 4, 1, true);
+  const tuftSpots = [];
+  for (let i = 0; i < 4200 && tuftSpots.length < 460; i++) {
+    const x = (pseudoRandom(i * 3.71 + 11.3) - 0.5) * 19.4;
+    const z = (pseudoRandom(i * 7.37 + 29.7) - 0.5) * 19.4;
+    if (isOpenLawn(x, z)) tuftSpots.push([x, z, i]);
+  }
+  const tufts = new THREE.InstancedMesh(tuftGeometry, tuftMaterial, tuftSpots.length);
+  tuftSpots.forEach(([x, z, seed], index) => {
+    const groundY = terrainHeight(x, z);
+    const scale = 0.7 + pseudoRandom(seed * 1.7) * 0.85;
+    dummy.position.set(x, groundY + 0.09 * scale, z);
+    dummy.rotation.set(0, pseudoRandom(seed * 2.9) * Math.PI, 0);
+    dummy.scale.set(scale, scale * (0.8 + pseudoRandom(seed * 3.3) * 0.5), scale);
+    dummy.updateMatrix();
+    tufts.setMatrixAt(index, dummy.matrix);
+  });
+  tufts.instanceMatrix.needsUpdate = true;
+  tufts.castShadow = false;
+  tufts.receiveShadow = true;
+  tufts.userData.noOutline = true;
+  scene.add(tufts);
+
+  // 小野花：白 / 粉 / 鹅黄三种颜色的独立实例组
+  const flowerGeometry = new THREE.IcosahedronGeometry(0.045, 0);
+  const flowerSpots = [[], [], []];
+  for (let i = 0; i < 3000 && (flowerSpots[0].length + flowerSpots[1].length + flowerSpots[2].length) < 240; i++) {
+    const x = (pseudoRandom(i * 5.13 + 71.9) - 0.5) * 19.0;
+    const z = (pseudoRandom(i * 2.61 + 43.1) - 0.5) * 19.0;
+    if (isOpenLawn(x, z)) flowerSpots[i % 3].push([x, z, i]);
+  }
+  flowerSpots.forEach((spots, groupIndex) => {
+    const mesh = new THREE.InstancedMesh(flowerGeometry, flowerMaterials[groupIndex], spots.length);
+    spots.forEach(([x, z, seed], index) => {
+      const groundY = terrainHeight(x, z);
+      const scale = 0.75 + pseudoRandom(seed * 4.3) * 0.7;
+      dummy.position.set(x, groundY + 0.07, z);
+      dummy.rotation.set(0, pseudoRandom(seed * 6.7) * Math.PI, 0);
+      dummy.scale.set(scale, scale * 0.8, scale);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(index, dummy.matrix);
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.castShadow = false;
+    mesh.receiveShadow = true;
+    mesh.userData.noOutline = true;
+    scene.add(mesh);
+  });
+}
+
+// ---------------------------------------------------------------- 路灯（夜里的主光源）
+// 石板路南边、鹅卵石带外侧；深色直杆 + 朝北横杆 + 上窄下宽的黑筒罩，灯泡在罩内朝下露出。
+const LAMP = {
+  poleHeight: 3.2,
+  armLength: 0.9,
+  shadeTop: 0.18,
+  shadeBottom: 0.34,
+  shadeHeight: 0.36
+};
+
+// 两盏：一盏偏西照亮石板路中段，一盏偏东照亮东段
+const LAMP_SPOTS = [
+  { x: -2.5, z: 8.0 },
+  { x: 6.4, z: 8.0 }
+];
+
+const lampMeta = [];
+
+{
+  const metalMaterial = new THREE.MeshStandardMaterial({ color: 0x14161C, roughness: 0.55, metalness: 0.45 });
+  const shadeMaterial = new THREE.MeshStandardMaterial({ color: 0x101218, roughness: 0.6, metalness: 0.4, side: THREE.DoubleSide });
+  const bulbMaterial = new THREE.MeshStandardMaterial({
+    color: 0xFFF2C6,
+    emissive: 0xFFC93C,
+    emissiveIntensity: 2.6,
+    roughness: 0.35,
+    metalness: 0.0
+  });
+  const footGeometry = new THREE.CylinderGeometry(0.15, 0.2, 0.18, 12);
+  const poleGeometry = new THREE.CylinderGeometry(0.044, 0.058, LAMP.poleHeight, 10);
+  const armGeometry = new THREE.CylinderGeometry(0.036, 0.036, LAMP.armLength, 8);
+  const shadeGeometry = new THREE.CylinderGeometry(
+    LAMP.shadeTop / 2, LAMP.shadeBottom / 2, LAMP.shadeHeight, 14, 1, true
+  );
+  const bulbGeometry = new THREE.SphereGeometry(0.082, 14, 10);
+
+  // 灯泡外的一层极弱辉光：只够让灯头不是一块死黑板子，不构成光柱
+  const glowCanvas = document.createElement('canvas');
+  glowCanvas.width = glowCanvas.height = 128;
+  const glowCtx = glowCanvas.getContext('2d');
+  const glowGradient = glowCtx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  glowGradient.addColorStop(0.0, 'rgba(255,240,196,0.85)');
+  glowGradient.addColorStop(0.4, 'rgba(255,201,60,0.28)');
+  glowGradient.addColorStop(1.0, 'rgba(255,180,50,0)');
+  glowCtx.fillStyle = glowGradient;
+  glowCtx.fillRect(0, 0, 128, 128);
+  const glowTexture = new THREE.CanvasTexture(glowCanvas);
+  glowTexture.colorSpace = THREE.SRGBColorSpace;
+  const glowMaterial = new THREE.SpriteMaterial({
+    map: glowTexture,
+    transparent: true,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    opacity: 0.42
+  });
+
+  LAMP_SPOTS.forEach((spot) => {
+    const groundY = terrainHeight(spot.x, spot.z);
+    const headZ = spot.z - LAMP.armLength;
+    const shadeY = groundY + LAMP.poleHeight - LAMP.shadeHeight / 2 - 0.02;
+    const bulbY = shadeY - LAMP.shadeHeight / 2 + 0.1;
+
+    const foot = new THREE.Mesh(footGeometry, metalMaterial);
+    foot.position.set(spot.x, groundY + 0.09, spot.z);
+    foot.castShadow = true;
+    foot.receiveShadow = true;
+    scene.add(foot);
+
+    const pole = new THREE.Mesh(poleGeometry, metalMaterial);
+    pole.position.set(spot.x, groundY + LAMP.poleHeight / 2, spot.z);
+    pole.castShadow = true;
+    pole.receiveShadow = true;
+    scene.add(pole);
+
+    const arm = new THREE.Mesh(armGeometry, metalMaterial);
+    arm.rotation.x = Math.PI / 2;
+    arm.position.set(spot.x, groundY + LAMP.poleHeight - 0.02, spot.z - LAMP.armLength / 2);
+    arm.castShadow = true;
+    arm.receiveShadow = true;
+    scene.add(arm);
+
+    // 筒罩：上口 0.18、下口 0.34、高 0.36，开口朝下
+    const shade = new THREE.Mesh(shadeGeometry, shadeMaterial);
+    shade.position.set(spot.x, shadeY, headZ);
+    shade.castShadow = true;
+    shade.receiveShadow = true;
+    scene.add(shade);
+
+    // 罩内灯泡：自发光，朝下露出来
+    const bulb = new THREE.Mesh(bulbGeometry, bulbMaterial);
+    bulb.position.set(spot.x, bulbY, headZ);
+    scene.add(bulb);
+
+    const glow = new THREE.Sprite(glowMaterial);
+    glow.position.set(spot.x, bulbY, headZ);
+    glow.scale.set(0.62, 0.62, 1);
+    glow.renderOrder = 4;
+    scene.add(glow);
+
+    // 暖黄聚光：从灯泡往下打，配宽光锥 + 大半影 → 灯下湿路面一圈暖光，边缘自然糊开
+    const light = new THREE.SpotLight(0xFFC93C, 42, 22, THREE.MathUtils.degToRad(40), 0.75, 1.5);
+    light.position.set(spot.x, bulbY, headZ);
+    light.target.position.set(spot.x, groundY - 0.2, headZ - 0.5);
+    light.castShadow = true;
+    light.shadow.mapSize.set(1024, 1024);
+    light.shadow.camera.near = 0.3;
+    light.shadow.camera.far = 22;
+    light.shadow.bias = -0.0016;
+    light.shadow.normalBias = 0.04;
+    scene.add(light);
+    scene.add(light.target);
+
+
+    lampMeta.push({ x: spot.x, z: spot.z, groundY, headZ, light, glow });
+  });
+}
+
+// ---------------------------------------------------------------- 日式石灯笼
+// 小道东侧、歇脚地南坡下方；夜里火袋透出暖光，是画面里第二处暖色点缀。
+const LANTERN = { x: 3.5, z: 0.7 };
+let lanternFireMaterial = null;
+
+{
+  const groundY = terrainHeight(LANTERN.x, LANTERN.z);
+  const stoneMaterial = new THREE.MeshStandardMaterial({ color: 0x9A998F, roughness: 0.95, metalness: 0.0 });
+  const darkStoneMaterial = new THREE.MeshStandardMaterial({ color: 0x77766D, roughness: 0.95, metalness: 0.0 });
+  const fireMaterial = lanternFireMaterial = new THREE.MeshStandardMaterial({
+    color: 0xFFE9BC,
+    emissive: 0xFFB347,
+    emissiveIntensity: 1.8,
+    roughness: 0.6,
+    metalness: 0.0
+  });
+
+  const place = (mesh, y) => {
+    mesh.position.set(LANTERN.x, groundY + y, LANTERN.z);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    return mesh;
+  };
+
+  place(new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.16, 0.5), darkStoneMaterial), 0.08);
+  place(new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.105, 0.62, 8), stoneMaterial), 0.47);
+  place(new THREE.Mesh(new THREE.BoxGeometry(0.44, 0.09, 0.44), darkStoneMaterial), 0.825);
+
+  // 火袋：中间一团暖光 + 四根角柱
+  place(new THREE.Mesh(new THREE.BoxGeometry(0.19, 0.2, 0.19), fireMaterial), 1.0);
+  [[-0.15, -0.15], [0.15, -0.15], [0.15, 0.15], [-0.15, 0.15]].forEach(([dx, dz]) => {
+    const post = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.28, 0.055), darkStoneMaterial);
+    post.position.set(LANTERN.x + dx, groundY + 1.01, LANTERN.z + dz);
+    post.castShadow = true;
+    post.receiveShadow = true;
+    scene.add(post);
+  });
+
+  // 宝盖 + 宝珠
+  const roof = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.22, 4), stoneMaterial);
+  roof.rotation.y = Math.PI / 4;
+  place(roof, 1.26);
+  place(new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), stoneMaterial), 1.4);
+}
+
+// ---------------------------------------------------------------- 路灯下的两个乐高小人
+// 第一个路灯正下方：男方站左侧撑伞（左手举伞）、右手搂着女方的腰；女方双手自然下垂；两人对视。
+// 乐高比例：大头、方身子、圆柱手臂、方块腿；整体约 1.3m，正好是 3.2m 灯杆的一半多一点。
+function tubeBetween(from, to, radius, material) {
+  const start = new THREE.Vector3(...from);
+  const end = new THREE.Vector3(...to);
+  const direction = new THREE.Vector3().subVectors(end, start);
+  const length = direction.length();
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, length, 8), material);
+  mesh.position.copy(start).addScaledVector(direction, 0.5);
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.normalize());
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+function buildMinifig(spec) {
+  const group = new THREE.Group();
+  const skinMaterial = new THREE.MeshStandardMaterial({ color: 0xF5CD30, roughness: 0.5, metalness: 0.0 });
+  const trouserMaterial = new THREE.MeshStandardMaterial({ color: spec.pants, roughness: 0.65, metalness: 0.0 });
+  const topMaterial = new THREE.MeshStandardMaterial({ color: spec.top, roughness: 0.6, metalness: 0.0 });
+  const hairMaterial = new THREE.MeshStandardMaterial({ color: spec.hair, roughness: 0.75, metalness: 0.0 });
+
+  const add = (geometry, material, x, y, z) => {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.position.set(x, y, z);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+    return mesh;
+  };
+
+  // 腿
+  [-0.088, 0.088].forEach((x) => {
+    add(new THREE.BoxGeometry(0.155, 0.42, 0.19), trouserMaterial, x, 0.21, 0);
+  });
+  // 胯
+  add(new THREE.BoxGeometry(0.34, 0.12, 0.2), trouserMaterial, 0, 0.48, 0);
+  // 上身：腰细胸宽两段
+  add(new THREE.BoxGeometry(0.33, 0.13, 0.19), topMaterial, 0, 0.6, 0);
+  add(new THREE.BoxGeometry(0.4, 0.32, 0.2), topMaterial, 0, 0.83, 0);
+  // 脖子与头：头是一段贴了脸的圆柱（上下盖用纯肤色）
+  add(new THREE.CylinderGeometry(0.085, 0.085, 0.05, 12), skinMaterial, 0, 0.99, 0);
+  const headGeometry = new THREE.CylinderGeometry(0.19, 0.19, 0.3, 24, 1, false);
+  headGeometry.rotateY(Math.PI);
+  const faceMaterial = new THREE.MeshStandardMaterial({
+    map: makeFaceTexture(spec.face),
+    roughness: 0.5,
+    metalness: 0.0
+  });
+  const head = new THREE.Mesh(headGeometry, [faceMaterial, skinMaterial, skinMaterial]);
+  head.position.set(0, 1.16, 0);
+  head.castShadow = true;
+  head.receiveShadow = true;
+  group.add(head);
+
+  // 头发：头顶一圈 + 后脑
+  add(new THREE.CylinderGeometry(0.2, 0.2, 0.14, 16), hairMaterial, 0, 1.27, -0.005);
+  add(new THREE.BoxGeometry(0.33, 0.2, 0.12), hairMaterial, 0, 1.15, -0.16);
+  if (spec.longHair) {
+    add(new THREE.BoxGeometry(0.26, 0.42, 0.1), hairMaterial, 0, 0.98, -0.18);
+  }
+
+  // 手臂（圆柱）+ 乐高经典 C 形手：手腕小圆柱 + 开口环
+  const shoulders = { left: [0.2, 0.94, 0.02], right: [-0.2, 0.94, 0.02] };
+  Object.keys(spec.hands).forEach((side) => {
+    const hand = spec.hands[side];
+    const shoulder = shoulders[side];
+    const armDir = new THREE.Vector3(
+      hand[0] - shoulder[0], hand[1] - shoulder[1], hand[2] - shoulder[2]
+    ).normalize();
+
+    group.add(tubeBetween(shoulder, hand, 0.055, topMaterial));
+
+    // 手腕：沿手臂方向的一小段圆柱
+    const wrist = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 0.075, 10), skinMaterial);
+    wrist.position.set(hand[0], hand[1], hand[2]);
+    wrist.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), armDir);
+    wrist.castShadow = true;
+    wrist.receiveShadow = true;
+    group.add(wrist);
+
+    // C 形爪：环面开一个口，环面本身含手臂方向，开口朝外上方
+    const claw = new THREE.Mesh(
+      new THREE.TorusGeometry(0.056, 0.024, 8, 18, Math.PI * 1.45),
+      skinMaterial
+    );
+    claw.position.set(
+      hand[0] + armDir.x * 0.055,
+      hand[1] + armDir.y * 0.055,
+      hand[2] + armDir.z * 0.055
+    );
+    claw.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), armDir);
+    claw.rotateX(Math.PI * 0.62);
+    claw.castShadow = true;
+    claw.receiveShadow = true;
+    group.add(claw);
+  });
+
+  group.position.set(spec.x, spec.groundY, spec.z);
+  group.rotation.y = spec.yaw;
+  return group;
+}
+
+// 画一张卡通表情贴图：粗黑描边的大眼睛 + 高光 + 弯眉毛 + 笑嘴 + 腮红，
+// 贴在乐高头部圆柱的侧面（用 Canvas 生成，不依赖任何外部素材）。
+function makeFaceTexture(face = {}) {
+  const width = 512;
+  const height = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  const cx = width / 2;
+  const ink = '#20160F';
+
+  // 皮肤底色（整张贴图都是脸，圆柱上下盖会被头发和脖子挡住）
+  ctx.fillStyle = '#F5CD30';
+  ctx.fillRect(0, 0, width, height);
+
+  const eyeDX = width * 0.075;
+  const eyeY = height * 0.44;
+  const eyeRX = height * 0.105;
+  const eyeRY = height * 0.155;
+  const line = height * 0.028;
+
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  [-1, 1].forEach((side) => {
+    const x = cx + side * eyeDX;
+
+    // 眼白
+    ctx.beginPath();
+    ctx.ellipse(x, eyeY, eyeRX, eyeRY, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFFDF6';
+    ctx.fill();
+    ctx.lineWidth = line;
+    ctx.strokeStyle = ink;
+    ctx.stroke();
+
+    // 大眼珠
+    ctx.beginPath();
+    ctx.ellipse(x + side * eyeRX * 0.1, eyeY + eyeRY * 0.16, eyeRX * 0.62, eyeRY * 0.6, 0, 0, Math.PI * 2);
+    ctx.fillStyle = ink;
+    ctx.fill();
+
+    // 高光
+    ctx.beginPath();
+    ctx.arc(x + side * eyeRX * 0.1 - eyeRX * 0.22, eyeY - eyeRY * 0.18, eyeRX * 0.24, 0, Math.PI * 2);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+
+    // 眉毛（上扬的粗弧）
+    ctx.beginPath();
+    ctx.lineWidth = line * 1.5;
+    ctx.strokeStyle = ink;
+    ctx.moveTo(x - side * eyeRX * 1.05, eyeY - eyeRY * (1.42 + (face.browLift || 0)));
+    ctx.quadraticCurveTo(
+      x,
+      eyeY - eyeRY * (2.0 + (face.browLift || 0)),
+      x + side * eyeRX * 1.0,
+      eyeY - eyeRY * (1.32 + (face.browLift || 0))
+    );
+    ctx.stroke();
+
+    // 腮红
+    ctx.beginPath();
+    ctx.ellipse(x + side * eyeRX * 1.15, eyeY + eyeRY * 1.35, eyeRX * 0.72, eyeRY * 0.36, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(242,120,142,0.55)';
+    ctx.fill();
+  });
+
+  // 笑嘴：粗黑弧线
+  const mouthY = height * 0.755;
+  const mouthW = width * 0.055;
+  ctx.beginPath();
+  ctx.lineWidth = line * 1.15;
+  ctx.strokeStyle = ink;
+  ctx.moveTo(cx - mouthW, mouthY);
+  ctx.quadraticCurveTo(cx, mouthY + height * (0.105 + (face.smile || 0)), cx + mouthW, mouthY);
+  ctx.stroke();
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = 4;
+  return texture;
+}
+const coupleGroup = new THREE.Group();
+{
+  // 站在主道（石板路）上，两人贴得很近
+  const manX = -2.98;
+  const womanX = -2.34;
+  const coupleZ = 6.0;
+  const manY = terrainHeight(manX, coupleZ) + 0.065;
+  const womanY = terrainHeight(womanX, coupleZ) + 0.065;
+
+  // 男方：面朝 +X（看向女方），左手举伞、右手搂腰
+  const man = buildMinifig({
+    x: manX, z: coupleZ, groundY: manY, yaw: Math.PI / 2,
+    top: 0x2F5AA8, pants: 0x30343D, hair: 0x2B1F18,
+    hands: {
+      left: [0.2, 1.2, 0.28],
+      right: [-0.12, 0.66, 0.42]
+    }
+  });
+  coupleGroup.add(man);
+
+  // 女方：面朝 -X，双手自然下垂
+  const woman = buildMinifig({
+    x: womanX, z: coupleZ, groundY: womanY, yaw: -Math.PI / 2,
+    top: 0xD8546E, pants: 0x3A3340, hair: 0x2B1F18, longHair: true,
+    hands: {
+      left: [0.26, 0.56, 0.03],
+      right: [-0.26, 0.56, 0.03]
+    }
+  });
+  coupleGroup.add(woman);
+
+  // 伞：透明伞面 + 细杆，撑在两人头顶
+  const umbrellaMat = new THREE.MeshStandardMaterial({
+    color: 0xE9F0F6,
+    roughness: 0.35,
+    metalness: 0.0,
+    transparent: true,
+    opacity: 0.72,
+    side: THREE.DoubleSide
+  });
+  const shaftMat = new THREE.MeshStandardMaterial({ color: 0x24262C, roughness: 0.5, metalness: 0.35 });
+
+  const canopyY = Math.max(manY, womanY) + 2.16;
+  const shaftX = -2.7;
+  const shaftZ = 5.8;
+
+  const canopy = new THREE.Mesh(new THREE.ConeGeometry(0.78, 0.3, 8), umbrellaMat);
+  canopy.position.set(shaftX, canopyY, shaftZ);
+  canopy.castShadow = true;
+  canopy.receiveShadow = true;
+  coupleGroup.add(canopy);
+
+  // 伞骨：8 根细线从顶心落到伞沿
+  for (let i = 0; i < 8; i++) {
+    const angle = (i / 8) * Math.PI * 2 + Math.PI / 8;
+    const rim = new THREE.Vector3(
+      shaftX + Math.cos(angle) * 0.76,
+      canopyY - 0.16,
+      shaftZ + Math.sin(angle) * 0.76
+    );
+    coupleGroup.add(tubeBetween(
+      [shaftX, canopyY + 0.15, shaftZ],
+      [rim.x, rim.y, rim.z],
+      0.012,
+      shaftMat
+    ));
+  }
+
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 1.35, 8), shaftMat);
+  shaft.position.set(shaftX, canopyY - 0.55, shaftZ);
+  shaft.castShadow = true;
+  coupleGroup.add(shaft);
+
+  const handle = new THREE.Mesh(new THREE.TorusGeometry(0.075, 0.022, 6, 12, Math.PI), shaftMat);
+  handle.position.set(shaftX, canopyY - 1.22, shaftZ + 0.075);
+  handle.rotation.set(Math.PI / 2, 0, 0);
+  coupleGroup.add(handle);
+
+  // 一点很弱的暖色补光：伞下地面/伞面反弹回来的光，只够让两张脸和眼睛看清
+  const coupleFill = new THREE.PointLight(0xFFD9A2, 0.85, 2.4, 2.0);
+  coupleFill.position.set(-2.66, Math.max(manY, womanY) + 1.3, 6.0);
+  coupleGroup.add(coupleFill);
+
+  coupleGroup.traverse((object) => {
+    if (object.isMesh) object.userData.isCouple = true;
+  });
+  coupleGroup.userData.outlines = [];
+  scene.add(coupleGroup);
+}
+
+// ---------------------------------------------------------------- 白天的老年夫妻
+// 只在晴天出现：两位老人并肩在石板路上散步，内侧的手牵在一起。
+const elderGroup = new THREE.Group();
+{
+  const walkX = 3.4;
+  const manZ = 5.66;
+  const womanZ = 6.34;
+  const manY = terrainHeight(walkX, manZ) + 0.065;
+  const womanY = terrainHeight(walkX, womanZ) + 0.065;
+  const handY = Math.max(manY, womanY) + 0.62;
+
+  const grandpa = buildMinifig({
+    x: walkX, z: manZ, groundY: manY, yaw: Math.PI / 2,
+    top: 0x8E7B5E, pants: 0x4A423A, hair: 0xB8B3AA,
+    face: { browLift: 0.04, smile: -0.015 },
+    hands: {
+      left: [0.26, 0.56, 0.03],
+      right: [-0.3, 0.62, 0.02]
+    }
+  });
+  elderGroup.add(grandpa);
+
+  const grandma = buildMinifig({
+    x: walkX, z: womanZ, groundY: womanY, yaw: Math.PI / 2,
+    top: 0xA98CA8, pants: 0x4E4650, hair: 0xCFCAC2, longHair: true,
+    face: { browLift: 0.04, smile: -0.015 },
+    hands: {
+      left: [0.3, 0.62, 0.02],
+      right: [-0.26, 0.56, 0.03]
+    }
+  });
+  elderGroup.add(grandma);
+
+  elderGroup.userData.handY = handY;
+  elderGroup.traverse((object) => {
+    if (object.isMesh) object.userData.isElder = true;
+  });
+  elderGroup.userData.outlines = [];
+  scene.add(elderGroup);
+}
+
+// ---------------------------------------------------------------- 三渲二：色阶分档 + 统一描边
+// 1) 全场材质换成 MeshToonMaterial，配一张 3 档的渐变贴图 → 明暗切三档、交界干脆；
+// 2) 每个物件再套一层"背面外扩"的描边壳，描边宽度按屏幕像素恒定。
+const toonGradient = (() => {
+  const data = new Uint8Array([110, 190, 255]);
+  const texture = new THREE.DataTexture(data, data.length, 1, THREE.RedFormat);
+  texture.minFilter = THREE.NearestFilter;
+  texture.magFilter = THREE.NearestFilter;
+  texture.generateMipmaps = false;
+  texture.needsUpdate = true;
+  return texture;
+})();
+
+const toonCache = new Map();
+
+function toToonMaterial(source) {
+  // 多材质（比如带贴图脸的头部）逐个转换
+  if (Array.isArray(source)) return source.map((item) => toToonMaterial(item));
+  // 反光片、光晕这类纯色叠加材质保持原样，不参与色阶分档
+  if (source.isMeshBasicMaterial || source.isShaderMaterial) return source;
+  // 同一个源材质只转一次，转好的挂在 source.userData.toon 上，方便天气切换时改色
+  const cached = toonCache.get(source);
+  if (cached) return cached;
+  const material = new THREE.MeshToonMaterial({
+    color: source.color ? source.color.clone() : new THREE.Color(0xffffff),
+    gradientMap: toonGradient,
+    vertexColors: source.vertexColors === true,
+    side: source.side,
+    map: source.map || null,
+    transparent: source.transparent === true,
+    opacity: source.opacity !== undefined ? source.opacity : 1
+  });
+  if (source.emissive) {
+    material.emissive.copy(source.emissive);
+    material.emissiveIntensity = source.emissiveIntensity;
+  }
+  toonCache.set(source, material);
+  source.userData.toon = material;
+  return material;
+}
+
+// 不描边的对象：地形、深色铺底、鹅卵石（太碎，描边会糊成一片）
+const outlineSkip = new Set([grassMesh, terraceBedMesh, pebbleMesh, wallCoreMesh]);
+
+const outlineMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    uColor: { value: new THREE.Color(0x121118) },
+    uThickness: { value: 0.0032 },
+    uAspect: { value: viewWidth() / viewHeight() }
+  },
+  vertexShader: `
+    uniform float uThickness;
+    uniform float uAspect;
+    void main() {
+      vec3 n = normal;
+      vec4 mvPosition = vec4(position, 1.0);
+      #ifdef USE_INSTANCING
+        mvPosition = instanceMatrix * mvPosition;
+        n = mat3(instanceMatrix) * n;
+      #endif
+      mvPosition = modelViewMatrix * mvPosition;
+      vec3 nView = normalize(normalMatrix * n);
+      vec4 clipN = projectionMatrix * vec4(nView, 0.0);
+      vec4 clip = projectionMatrix * mvPosition;
+      vec2 dir = clipN.xy;
+      float len = length(dir);
+      dir = len > 1e-6 ? dir / len : vec2(0.0);
+      dir.x /= uAspect;
+      clip.xy += dir * uThickness * clip.w;
+      gl_Position = clip;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uColor;
+    void main() {
+      gl_FragColor = vec4(uColor, 1.0);
+    }
+  `,
+  side: THREE.BackSide
+});
+
+{
+  scene.updateMatrixWorld(true);
+  const meshes = [];
+  scene.traverse((obj) => {
+    if ((obj.isMesh || obj.isInstancedMesh) && !outlineSkip.has(obj) && !obj.userData.noOutline) meshes.push(obj);
+  });
+
+  meshes.forEach((mesh) => {
+    mesh.material = toToonMaterial(mesh.material);
+  });
+
+  meshes.forEach((mesh) => {
+    let outline;
+    if (mesh.isInstancedMesh) {
+      outline = new THREE.InstancedMesh(mesh.geometry, outlineMaterial, mesh.count);
+      outline.instanceMatrix.copy(mesh.instanceMatrix);
+      outline.instanceMatrix.needsUpdate = true;
+    } else {
+      outline = new THREE.Mesh(mesh.geometry, outlineMaterial);
+    }
+    outline.matrixAutoUpdate = false;
+    outline.matrix.copy(mesh.matrixWorld);
+    if (mesh.userData.isCouple) coupleGroup.userData.outlines.push(outline);
+    if (mesh.userData.isElder) elderGroup.userData.outlines.push(outline);
+    outline.castShadow = false;
+    outline.receiveShadow = false;
+    scene.add(outline);
+  });
+}
+
+// ---------------------------------------------------------------- 夜雨：地面暖光晕 + 雨丝
+// 灯下那圈暖光是"边缘糊开的径向渐变"（顶点色衰减 + 叠加混合），不是硬边光圈，
+// 也不是一个锥体几何；加灯的时候它会自然叠在湿路面上。
+{
+  const haloRadius = 2.5;
+  const haloMaterial = new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.55,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false
+  });
+
+  lampMeta.forEach((lamp) => {
+    const haloGeometry = new THREE.CircleGeometry(haloRadius, 48);
+    haloGeometry.rotateX(-Math.PI / 2);
+    const haloPositions = haloGeometry.attributes.position;
+    const haloColors = new Float32Array(haloPositions.count * 3);
+    for (let i = 0; i < haloPositions.count; i++) {
+      const lx = haloPositions.getX(i);
+      const lz = haloPositions.getZ(i);
+      const wx = lamp.x + lx;
+      const wz = lamp.headZ + lz;
+      haloPositions.setY(i, terrainHeight(wx, wz) + 0.022);
+      const d = Math.min(1, Math.hypot(lx, lz) / haloRadius);
+      const falloff = Math.pow(1 - d, 2.3);
+      haloColors[i * 3 + 0] = 1.00 * falloff;
+      haloColors[i * 3 + 1] = 0.78 * falloff;
+      haloColors[i * 3 + 2] = 0.38 * falloff;
+    }
+    haloGeometry.setAttribute('color', new THREE.BufferAttribute(haloColors, 3));
+    haloGeometry.computeVertexNormals();
+
+    const halo = new THREE.Mesh(haloGeometry, haloMaterial);
+    halo.position.set(lamp.x, 0, lamp.headZ);
+    halo.userData.noOutline = true;
+    halo.userData.wet = true;
+    halo.renderOrder = 3;
+    scene.add(halo);
+  });
+}
+
+// 大雨：大量白色/浅蓝斜线段，循环下落
+const RAIN_COUNT = 2000;
+const RAIN_AREA = 13;
+const RAIN_TOP = 13;
+const RAIN_FLOOR = -1.2;
+const RAIN_LENGTH = 0.75;
+const rainDir = new THREE.Vector3(0.17, -1, 0.07).normalize();
+const rainTailOffset = rainDir.clone().multiplyScalar(-RAIN_LENGTH);
+
+const rainDrops = [];
+const rainPositions = new Float32Array(RAIN_COUNT * 6);
+for (let i = 0; i < RAIN_COUNT; i++) {
+  rainDrops.push({
+    x: (Math.random() - 0.5) * RAIN_AREA * 2,
+    y: RAIN_FLOOR + Math.random() * (RAIN_TOP - RAIN_FLOOR),
+    z: (Math.random() - 0.5) * RAIN_AREA * 2,
+    speed: 13 + Math.random() * 7
+  });
+}
+
+const rainGeometry = new THREE.BufferGeometry();
+rainGeometry.setAttribute('position', new THREE.BufferAttribute(rainPositions, 3));
+
+const rainMesh = new THREE.LineSegments(
+  rainGeometry,
+  new THREE.LineBasicMaterial({
+    color: 0xC6DCF7,
+    transparent: true,
+    opacity: 0.42,
+    depthWrite: false
+  })
+);
+rainMesh.frustumCulled = false;
+rainMesh.userData.noOutline = true;
+scene.add(rainMesh);
+
+function updateRain(delta) {
+  const positions = rainGeometry.attributes.position.array;
+  for (let i = 0; i < RAIN_COUNT; i++) {
+    const drop = rainDrops[i];
+    drop.y -= drop.speed * delta;
+    if (drop.y < RAIN_FLOOR) {
+      drop.y = RAIN_TOP + Math.random() * 2;
+      drop.x = (Math.random() - 0.5) * RAIN_AREA * 2;
+      drop.z = (Math.random() - 0.5) * RAIN_AREA * 2;
+    }
+    const base = i * 6;
+    positions[base + 0] = drop.x;
+    positions[base + 1] = drop.y;
+    positions[base + 2] = drop.z;
+    positions[base + 3] = drop.x + rainTailOffset.x;
+    positions[base + 4] = drop.y + rainTailOffset.y;
+    positions[base + 5] = drop.z + rainTailOffset.z;
+  }
+  rainGeometry.attributes.position.needsUpdate = true;
+}
+
+// 鹅卵石带上的浅色反光块（贴着地形的一片片湿光）
+const PEBBLE_SHEEN_SPOTS = [
+  [-3.4, 5.3, 0.95], [-1.2, 6.5, 1.05], [1.3, 5.6, 0.85], [3.5, 6.4, 1.0],
+  [5.4, 5.4, 0.8], [0.5, 3.2, 0.9], [-1.9, 2.1, 0.85], [1.5, -0.3, 0.8]
+];
+PEBBLE_SHEEN_SPOTS.forEach(([x, z, radius]) => {
+  const geometry = new THREE.CircleGeometry(radius, 20);
+  geometry.rotateX(-Math.PI / 2);
+  const positions = geometry.attributes.position;
+  for (let i = 0; i < positions.count; i++) {
+    positions.setY(i, terrainHeight(x + positions.getX(i), z + positions.getZ(i)) + 0.055);
+  }
+  geometry.computeVertexNormals();
+  const patch = new THREE.Mesh(geometry, sheenMaterial);
+  patch.position.set(x, 0, z);
+  patch.userData.noOutline = true;
+  patch.userData.wet = true;
+  patch.renderOrder = 2;
+  scene.add(patch);
+});
+
+// 樱花花瓣：白天飘落，给画面加一层二次元常见的"季节感"
+const PETAL_COUNT = 150;
+const petalState = [];
+const petalDummy = new THREE.Object3D();
+const petalMesh = new THREE.InstancedMesh(
+  new THREE.PlaneGeometry(0.1, 0.065),
+  new THREE.MeshBasicMaterial({
+    color: 0xF7C6D6,
+    transparent: true,
+    opacity: 0.85,
+    side: THREE.DoubleSide,
+    depthWrite: false
+  }),
+  PETAL_COUNT
+);
+petalMesh.frustumCulled = false;
+petalMesh.visible = false;
+petalMesh.userData.noOutline = true;
+scene.add(petalMesh);
+
+for (let i = 0; i < PETAL_COUNT; i++) {
+  petalState.push({
+    x: (Math.random() - 0.5) * 20,
+    y: Math.random() * 9 + 0.4,
+    z: (Math.random() - 0.5) * 20,
+    fall: 0.45 + Math.random() * 0.5,
+    spin: (Math.random() - 0.5) * 2.4,
+    phase: Math.random() * Math.PI * 2,
+    angle: Math.random() * Math.PI
+  });
+}
+
+function updatePetals(delta, elapsed) {
+  if (!petalMesh.visible) return;
+  for (let i = 0; i < PETAL_COUNT; i++) {
+    const petal = petalState[i];
+    petal.y -= petal.fall * delta;
+    petal.x += Math.sin(elapsed * 0.8 + petal.phase) * 0.4 * delta;
+    petal.z += Math.cos(elapsed * 0.62 + petal.phase) * 0.3 * delta;
+    petal.angle += petal.spin * delta;
+    if (petal.y < 0.12) {
+      petal.y = 9 + Math.random() * 2.5;
+      petal.x = (Math.random() - 0.5) * 20;
+      petal.z = (Math.random() - 0.5) * 20;
+    }
+    petalDummy.position.set(petal.x, petal.y, petal.z);
+    petalDummy.rotation.set(petal.angle * 0.7, petal.angle, petal.angle * 0.45);
+    petalDummy.updateMatrix();
+    petalMesh.setMatrixAt(i, petalDummy.matrix);
+  }
+  petalMesh.instanceMatrix.needsUpdate = true;
+}
+
+// ---------------------------------------------------------------- 天气切换（雨夜 / 晴天白日）
+// 只切灯光、天空、草地与楼体的色板、以及"湿 / 灯"这些东西的可见性，几何体一个都不重建。
+const WEATHER_PRESETS = {
+  night: {
+    background: 0x141D38,
+    skyColor: 0x2A3760, groundColor: 0x0E1218, skyIntensity: 1.15,
+    sunColor: 0x8FA6D8, sunIntensity: 0.78,
+    grassDark: 0x263A22, grassLight: 0x31482C, grassSide: 0x1B2918,
+    wall: 0x5D3226, roof: 0x43241A, plinth: 0x3B1D14,
+    leaf: 0x27412A, bark: 0x2E241B, blossom: 0x8F5C71, tuft: 0x2E3A28, tuftDim: true,
+    skyTop: 0x0B1430, skyBottom: 0x22345C, lightPos: MOON_LIGHT_POSITION,
+    lampsOn: true, rainOn: true, wetOn: true, petalsOn: false
+  },
+  day: {
+    background: 0xC4DCEF,
+    skyColor: 0xDCEBF8, groundColor: 0x7E8C5F, skyIntensity: 1.3,
+    sunColor: 0xFFF5E4, sunIntensity: 2.55,
+    grassDark: 0x4E6A38, grassLight: 0x5F7E46, grassSide: 0x35462A,
+    wall: 0x8A4632, roof: 0x683A2A, plinth: 0x5A3124,
+    leaf: 0x4C7338, bark: 0x5A4534, blossom: 0xF2B8CB, tuft: 0x4C7A3A, tuftDim: false,
+    skyTop: 0x5C9BE4, skyBottom: 0xCBE4F8, lightPos: [8, 16, 10],
+    lampsOn: false, rainOn: false, wetOn: false, petalsOn: true
+  }
+};
+
+// 草地顶面网格的顶点数：之后的是侧壁/底面，统一用侧面色
+const grassGridVertexCount = (GROUND_SEGMENTS + 1) * (GROUND_SEGMENTS + 1);
+
+function repaintGrass() {
+  const positions = groundGeometry.attributes.position;
+  const colors = groundGeometry.attributes.color;
+  const mixed = new THREE.Color();
+  for (let i = 0; i < positions.count; i++) {
+    if (i < grassGridVertexCount) {
+      grassColorAt(positions.getX(i), positions.getZ(i), mixed);
+    } else {
+      mixed.copy(grassSide);
+    }
+    colors.setXYZ(i, mixed.r, mixed.g, mixed.b);
+  }
+  colors.needsUpdate = true;
+}
+
+// 源材质在换成 Toon 时留了 toon 副本（source.userData.toon），改色要改那份
+const liveMaterial = (material) => material.userData.toon || material;
+
+function applyWeather(name) {
+  const preset = WEATHER_PRESETS[name];
+  if (!preset) return;
+
+  scene.background.setHex(preset.background);
+  skyUniforms.uTop.value.setHex(preset.skyTop);
+  skyUniforms.uBottom.value.setHex(preset.skyBottom);
+
+  skyLight.color.setHex(preset.skyColor);
+  skyLight.groundColor.setHex(preset.groundColor);
+  skyLight.intensity = preset.skyIntensity;
+
+  sunLight.color.setHex(preset.sunColor);
+  sunLight.intensity = preset.sunIntensity;
+  if (preset.lightPos) sunLight.position.set(preset.lightPos[0], preset.lightPos[1], preset.lightPos[2]);
+  moonFill.visible = preset.rainOn;
+
+  grassDark.setHex(preset.grassDark);
+  grassLight.setHex(preset.grassLight);
+  grassSide.setHex(preset.grassSide);
+  repaintGrass();
+
+  liveMaterial(BUILDING_MATERIALS.wall).color.setHex(preset.wall);
+  liveMaterial(BUILDING_MATERIALS.roof).color.setHex(preset.roof);
+  liveMaterial(BUILDING_MATERIALS.plinth).color.setHex(preset.plinth);
+
+  liveMaterial(leafMaterial).color.setHex(preset.leaf);
+  liveMaterial(blossomMaterial).color.setHex(preset.blossom);
+  liveMaterial(tuftMaterial).color.setHex(preset.tuft);
+  flowerMaterials.forEach((material) => {
+    liveMaterial(material).color.setHex(preset.tuftDim ? 0x6B7280 : material.userData.dayColor);
+  });
+  liveMaterial(barkMaterial).color.setHex(preset.bark);
+
+  liveMaterial(lanternFireMaterial).emissiveIntensity = preset.lampsOn ? 1.8 : 0.15;
+  moonGroup.visible = preset.rainOn;
+  coupleGroup.visible = preset.rainOn;
+  coupleGroup.userData.outlines.forEach((outline) => { outline.visible = preset.rainOn; });
+  elderGroup.visible = !preset.rainOn;
+  elderGroup.userData.outlines.forEach((outline) => { outline.visible = !preset.rainOn; });
+  rainMesh.visible = preset.rainOn;
+  petalMesh.visible = preset.petalsOn;
+  lampMeta.forEach((lamp) => {
+    lamp.light.visible = preset.lampsOn;
+    lamp.glow.visible = preset.lampsOn;
+  });
+
+  scene.traverse((object) => {
+    if (object.userData.wet) object.visible = preset.wetOn;
+  });
+
+  document.querySelectorAll('#weather-panel button').forEach((button) => {
+    button.classList.toggle('is-active', button.dataset.weather === name);
+  });
+}
+
+document.querySelectorAll('#weather-panel button').forEach((button) => {
+  button.addEventListener('click', () => applyWeather(button.dataset.weather));
+});
+
+// 开场按雨夜预设刷一遍，保证初始状态和按钮高亮一致
+applyWeather('night');
+
+// ---------------------------------------------------------------- 自适应取景 + 窗口 resize
+// 宽屏用默认机位；竖屏（手机）时按水平视角反推距离，保证台座两侧不被切掉。
+const CAMERA_TARGET = new THREE.Vector3(0, 0.4, 0);
+const CAMERA_DIR = new THREE.Vector3(-18.5, 16.1, 22.5).normalize();
+const CAMERA_DEFAULT_DISTANCE = 33.28;
+
+function fitCameraToViewport() {
+  const aspect = viewWidth() / viewHeight();
+  let distance = CAMERA_DEFAULT_DISTANCE;
+  if (aspect < 1.35) {
+    const halfH = Math.atan(Math.tan(THREE.MathUtils.degToRad(22.5)) * aspect);
+    const halfWidth = 12.6;
+    distance = THREE.MathUtils.clamp(halfWidth / Math.sin(halfH) * 0.94, CAMERA_DEFAULT_DISTANCE, 72);
+  }
+  camera.position.copy(CAMERA_TARGET).addScaledVector(CAMERA_DIR, distance);
+  controls.target.copy(CAMERA_TARGET);
+  controls.update();
+}
+
+window.addEventListener('resize', () => {
+  camera.aspect = viewWidth() / viewHeight();
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(viewWidth(), viewHeight());
+  outlineMaterial.uniforms.uAspect.value = viewWidth() / viewHeight();
+  fitCameraToViewport();
+});
+
+fitCameraToViewport();
+
+// ---------------------------------------------------------------- 渲染循环
+const clock = new THREE.Clock();
+function animate() {
+  const delta = Math.min(clock.getDelta(), 0.05);
+  const elapsed = clock.elapsedTime;
+  controls.update();
+  updateRain(delta);
+  updatePetals(delta, elapsed);
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(animate);
+</script>
+</body>
+</html>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
